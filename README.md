@@ -87,12 +87,7 @@ python3.12 -m unittest discover -s tests -v
 
 Tests use synthetic in-memory resources only. No cluster access, OCI credentials or real inventory is required. GitHub Actions runs the same tests on Python 3.12.
 
-## Publishing
-
-See [Upload to GitHub](docs/PUBLISHING.md). The export contains no real cluster inventory, credentials or generated assessment reports. Keep local output under the ignored `runs/` directory.
-
 ## License
 
 [Universal Permissive License (UPL), Version 1.0](LICENSE.txt).
 
-Repository documentation layout was informed by [oci-log-mover](https://github.com/Umashankar-S/oci-log-mover). The assessor script is preserved byte-for-byte from the supplied reviewed version; see [provenance](docs/PROVENANCE.md).
