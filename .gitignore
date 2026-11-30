@@ -1,0 +1,27 @@
+# Local outputs and assessment evidence
+/runs/
+/OUT/
+/outputs/
+**/inventory.json
+**/report-data.json
+**/upgrade-assessment.html
+**/upgrade-assessment.xlsx
+*.inspect.ndjson
+# Python and editors
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.DS_Store
+.idea/
+.vscode/
+# Local credentials
+.env
+.env.*
+!.env.example
+.oci/
+.kube/
+kubeconfig
+*.pem
+*.key
