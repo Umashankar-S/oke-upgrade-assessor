@@ -50,8 +50,8 @@ REF = {
     'pdb': 'https://kubernetes.io/docs/tasks/run-application/configure-pdb/',
     'webhook': 'https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/',
     'apiservice': 'https://kubernetes.io/docs/tasks/extend-kubernetes/configure-aggregation-layer/',
-    'gitrepo': 'https://kubernetes.io/docs/concepts/storage/volumes/#gitrepo',
-    'extips': 'https://kubernetes.io/docs/concepts/services-networking/service/#external-ips',
+    'gitrepo': 'https://kubernetes.io/blog/2026/04/22/kubernetes-v1-36-release/',
+    'extips': 'https://kubernetes.io/blog/2026/04/22/kubernetes-v1-36-release/',
     'ingress_nginx': 'https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/',
     'kubectl_skew': 'https://kubernetes.io/releases/version-skew-policy/#kubectl',
     'lb_tls': D + 'Content/ContEng/Tasks/contengcreatingloadbalancer.htm',
@@ -177,6 +177,8 @@ def build_rounds(source, target, offered, steps):
         if key in steps:
             return steps[key]
         cands = [norm(v) for v in offered if version(v)[:2] == (1, m)]
+        stable = [v for v in cands if version(v)[2] != 0]  # .0 patches are OKE preview versions
+        cands = stable or cands
         return max(cands, key=version) if cands else key
 
     final = norm(target) if parts == 3 else resolve(t[1])
@@ -294,7 +296,7 @@ def project_nodes(payload):
         ready = next((c['status'] for c in st.get('conditions', []) if c.get('type') == 'Ready'), 'Unknown')
         rows.append({'Name': meta.get('name', ''), 'InternalIP': ip, 'Kubelet': info.get('kubeletVersion', ''), 'Runtime': info.get('containerRuntimeVersion', ''),
                      'OS': info.get('osImage', ''), 'Kernel': info.get('kernelVersion', ''), 'Arch': info.get('architecture', ''),
-                     'Zone': labels.get('topology.kubernetes.io/zone', ''), 'Shape': labels.get('node.kubernetes.io/instance-type', ''),
+                     'Zone': labels.get('topology.kubernetes.io/zone', ''), 'Karpenter': labels.get('karpenter.sh/nodepool', ''), 'Shape': labels.get('node.kubernetes.io/instance-type', ''),
                      'Ready': ready, 'Unschedulable': bool(spec.get('unschedulable'))})
     return rows
 
@@ -402,6 +404,172 @@ def workload_rollout_rows(inv):
 
 
 
+
+# ----------------------------------------------------------------------------------------------
+# Workload impact: one row per namespace (Deployments / StatefulSets / bare pods)
+# ----------------------------------------------------------------------------------------------
+# code -> (severity, what happens during a node drain, required fix). Severity order: DOWNTIME > BLOCKED > RISK.
+IMPACT = collections.OrderedDict([
+    ('bare', ('DOWNTIME', 'Unmanaged pod is deleted on drain and never recreated',
+              'Run it under a Deployment/StatefulSet/Job; drain does not recreate bare pods')),
+    ('single', ('DOWNTIME', 'Single replica: service is down from eviction until the replacement pod is Ready',
+                'Run >=2 ready replicas spread over nodes (stateless). StatefulSets: scale only if the application supports HA/quorum, otherwise schedule planned downtime')),
+    ('degraded', ('DOWNTIME', 'Fewer ready replicas than desired: one eviction reduces capacity further',
+                  'Restore readiness and finish any rollout before draining')),
+    ('colocated', ('DOWNTIME', 'All ready replicas run on one node: draining that node removes them all',
+                   'Add topologySpreadConstraints or podAntiAffinity (hostname/zone), let pods reschedule, confirm >=2 nodes')),
+    ('pdb_zero', ('BLOCKED', 'PodDisruptionBudget allows 0 disruptions: eviction is refused and the drain stalls',
+                  'Add healthy replicas so allowed disruptions >= 1, or relax the budget (for example maxUnavailable: 1). Do not delete the PDB automatically')),
+    ('pdb_overlap', ('BLOCKED', 'More than one PDB selects the pods: the eviction API rejects the request',
+                     'Keep exactly one PDB per workload')),
+    ('no_pdb', ('RISK', '>=2 replicas but no PDB: concurrent drains can evict every replica at once',
+                'Add a PDB with maxUnavailable: 1 (or minAvailable: replicas-1)')),
+    ('no_spread', ('RISK', '>=2 replicas without topology spread/anti-affinity: replicas may share a node after rescheduling',
+                   'Add topologySpreadConstraints (kubernetes.io/hostname and zone) or podAntiAffinity')),
+    ('no_probe', ('RISK', 'No readiness probe on every container: traffic can reach pods before they are ready',
+                  'Add readinessProbe so rollouts and drains only shift traffic to ready pods')),
+    ('pvc', ('RISK', 'Persistent volume must detach/attach on the new node (AD-bound block volumes)',
+             'Keep the volume AD in the new pool placement; allow detach/attach time; test restore and data integrity')),
+    ('sts_local', ('RISK', 'StatefulSet uses emptyDir/hostPath: data is lost or stays on the old node',
+                   'Confirm the data is disposable, otherwise move it to a PVC')),
+])
+SEV_ORDER = {'DOWNTIME': 0, 'BLOCKED': 1, 'RISK': 2}
+
+
+def workload_impact(inv):
+    """Per-workload findings from the snapshot (replicas, PDBs, pod placement). None when workload data was not collected."""
+    res = inv['resources']
+    data, pods, pdbs = res.get('rollout_workloads'), res.get('rollout_pods'), res.get('pdbs')
+    if data is None:
+        return None
+    out = []
+    for w in data:
+        if w['Desired'] == 0:
+            continue  # scaled to zero: nothing runs, nothing to disrupt
+        codes = []
+        matching = [p for p in pdbs or [] if p['Namespace'] == w['Namespace'] and 'Selector' in p and selector_matches(p['Selector'], w['Labels'])]
+        selected = [p for p in pods or [] if p['Namespace'] == w['Namespace'] and w.get('Selector') and selector_matches(w['Selector'], p['Labels'])]
+        nodes = {p['Node'] for p in selected if p['Ready'] and p['Node']}
+        multi = w['Desired'] > 1
+        if not multi:
+            codes.append('single')
+        if w['Ready'] < w['Desired']:
+            codes.append('degraded')
+        if multi and pods is not None and w['Ready'] >= 1 and len(nodes) == 1:
+            codes.append('colocated')
+        if pdbs is not None:
+            if len(matching) > 1:
+                codes.append('pdb_overlap')
+            if any(p['Allowed'] == 0 and p['Expected'] > 0 for p in matching):
+                codes.append('pdb_zero')
+            if multi and not matching:
+                codes.append('no_pdb')
+        if multi and 'colocated' not in codes and not w['TopologySpread'] and not (w['Affinity'] or {}).get('podAntiAffinity'):
+            codes.append('no_spread')
+        if not w['ReadinessProbes']:
+            codes.append('no_probe')
+        if (w['PVCs'] or w['ClaimTemplates']) and multi:
+            codes.append('pvc')
+        if w['Kind'] == 'StatefulSet' and w['LocalStorage']:
+            codes.append('sts_local')
+        if not multi and (w['PVCs'] or w['ClaimTemplates']):
+            codes.append('pvc')
+        out.append({'Namespace': w['Namespace'], 'Kind': w['Kind'], 'Name': w['Name'], 'Codes': codes})
+    for p in pods or []:
+        if p['Kind'] == 'Pod' and not p['Owner']:
+            out.append({'Namespace': p['Namespace'], 'Kind': 'Pod', 'Name': p['Name'], 'Codes': ['bare']})
+    return out
+
+
+def workload_impact_rows(inv):
+    """One row per namespace -> (rows, stats). Workloads are grouped under the fix they need."""
+    found = workload_impact(inv)
+    if found is None:
+        return [{'Namespace': '(all)', 'Result': 'UNVERIFIED', 'Impact': 'Not assessed', 'Deployments (need fixes / total)': '', 'StatefulSets (need fixes / total)': '',
+                 'Required fixes (grouped, with workloads)': 'Workload data not collected (legacy snapshot or failed query). Recollect with this script.', 'Not impacted': '', 'Reference': REF['pdb']}], {'blocked': 0, 'downtime': 0, 'risk': 0, 'workloads': 0, 'namespaces': 0}
+    missing = [q for q in ('pods', 'deployments', 'statefulsets', 'poddisruptionbudgets') if not any(c['Query'] == q and c['Status'] == 'COLLECTED' for c in inv['coverage'])]
+    by_ns = collections.defaultdict(list)
+    for x in found:
+        by_ns[x['Namespace']].append(x)
+    rows, stats = [], {'blocked': 0, 'downtime': 0, 'risk': 0, 'workloads': 0, 'namespaces': 0}
+    for ns, items in sorted(by_ns.items()):
+        fixes = collections.OrderedDict((c, []) for c in IMPACT)
+        for x in items:
+            for c in x['Codes']:
+                fixes[c].append('%s/%s' % (x['Kind'], x['Name']))
+        sevs = {IMPACT[c][0] for c, v in fixes.items() if v}
+        flagged = {x['Kind'] + '/' + x['Name'] for x in items if x['Codes']}
+        ok = [x['Name'] for x in items if not x['Codes']]
+        lines = ['[%s] %s -> %s: %s' % (IMPACT[c][0], IMPACT[c][1], IMPACT[c][2], short(v, 12)) for c, v in sorted(fixes.items(), key=lambda kv: SEV_ORDER[IMPACT[kv[0]][0]]) if v]
+        kinds = lambda k: '%d / %d' % (sum(1 for x in items if x['Kind'] == k and x['Codes']), sum(1 for x in items if x['Kind'] == k))
+        down, block = 'DOWNTIME' in sevs, 'BLOCKED' in sevs
+        result = 'FAIL' if down or block else 'UNVERIFIED' if 'RISK' in sevs else 'PASS'
+        impact = 'Downtime expected + drain blocked' if down and block else 'Downtime expected' if down else 'Drain blocked (upgrade stalls)' if block else 'At risk (no availability guarantee)' if result == 'UNVERIFIED' else 'No impact expected'
+        stats['downtime'] += down
+        stats['blocked'] += block
+        stats['risk'] += result == 'UNVERIFIED'
+        stats['workloads'] += len(flagged)
+        stats['namespaces'] += result != 'PASS'
+        rows.append({'Namespace': ns, 'Result': result, 'Impact': impact, 'Deployments (need fixes / total)': kinds('Deployment'), 'StatefulSets (need fixes / total)': kinds('StatefulSet'),
+                     'Required fixes (grouped, with workloads)': '\n'.join(lines) or 'Replicas, PDB and pod placement look drain-safe in this snapshot. Not an application SLO test.',
+                     'Not impacted': short(ok, 6), 'Reference': REF['pdb']})
+    if missing:
+        rows.insert(0, {'Namespace': '(coverage)', 'Result': 'UNVERIFIED', 'Impact': 'Incomplete data', 'Deployments (need fixes / total)': '', 'StatefulSets (need fixes / total)': '',
+                        'Required fixes (grouped, with workloads)': 'Missing successful queries: %s. Results below are partial.' % ', '.join(missing), 'Not impacted': '', 'Reference': REF['pdb']})
+    order = {'FAIL': 0, 'UNVERIFIED': 1, 'PASS': 2}
+    rows.sort(key=lambda r: (order[r['Result']], r['Namespace']))
+    return rows, stats
+
+
+def critical_rows(report, inv, groups, rounds):
+    """The CRITICAL list, each item with evidence taken from this run."""
+    res, sh = inv['resources'], report['sheets']
+    wl = res.get('rollout_workloads') or []
+    last = rounds[-1]['Label']
+    names = lambda xs, n=6: short(xs, n) or 'none'
+    sts = sorted('%s/%s' % (w['Namespace'], w['Name']) for w in wl if w['Kind'] == 'StatefulSet' and (w['PVCs'] or w['ClaimTemplates']) and w['Desired'])
+    hooks = res.get('webhooks') or []
+    failh = [h for h in hooks if h['FailurePolicy'] == 'Fail']
+    convs = [x for x in res.get('crds', []) if x['Conversion'] == 'Webhook']
+    crds = res.get('crds')
+    stale = [x['Name'] for x in crds or [] if set(x['Stored']) - set(x['Specified'])]
+    multi = [x['Name'] for x in crds or [] if len(x['Stored']) > 1]
+    imgs = sorted({w['Image'] for w in res.get('workloads', []) if w['Image'] != 'auto'})
+    short_names = [i for i in imgs if not image_parts(i)[3]]
+    floating = [i for i in imgs if not image_parts(i)[2] and image_parts(i)[1] in ('', 'latest')]
+    dep = res.get('deprecated_apis')
+    removed = [d for d in dep or [] if d['RemovedIn'] and version(d['RemovedIn']) <= (1, kminor(rounds[-1]['To']))]
+    core = [x for x in sh.get('1 Add-ons', []) if re.match(r'(CoreDNS|Flannel|KubeProxy|.*CSI|.*Calico|.*VCN)', x['Component'])]
+    velero = [g for g in groups.values() if g['id'] == 'velero']
+    pools = ['%s (%s nodes, %s)' % (p['Name'], p['Size'], short(p['ADs']) or 'AD n/a') for p in inv.get('nodepools', [])]
+    wi_rows, wi = workload_impact_rows(inv)
+    ev = {
+        'StatefulSet PVC migration': (('%d StatefulSet(s) with persistent volumes: %s' % (len(sts), names(sts))) if res.get('rollout_workloads') is not None else 'Workload data not collected', 'UNVERIFIED' if sts or res.get('rollout_workloads') is None else 'PASS'),
+        'Backup and restore': ('Velero %s detected' % short(sorted({g['current'] for g in velero})) if velero else 'No Velero image detected (other backup tooling may exist)', 'MANUAL'),
+        'Admission and CRD conversion': ('%d fail-closed webhook(s); %d CRD conversion webhook(s)' % (len(failh), len(convs)), 'UNVERIFIED' if failh or convs else 'PASS'),
+        'CRD stored-version migration': ('%d CRD(s) with stored versions missing from spec; %d with multiple stored versions' % (len(stale), len(multi)) if crds is not None else 'CRDs not collected', 'FAIL' if stale else 'UNVERIFIED' if multi or crds is None else 'PASS'),
+        'Target pool capacity and network': ('Node pools: %s' % (names(pools) if pools else 'not collected (no OCI data)'), 'MANUAL'),
+        'CSI and CNI compatibility': ('Add-on results for the last round: %s' % (short('%s=%s' % (x['Component'], x['Result']) for x in core) or 'none collected'), worst([x['Result'] for x in core]) if core else 'MANUAL'),
+        'Fresh image pull and architecture': ('%d short-name image(s), %d mutable/untagged image(s) of %d' % (len(short_names), len(floating), len(imgs)), 'UNVERIFIED' if short_names or floating else 'PASS'),
+        'Deprecated API clients': ('%d API(s) removed by the target are still requested' % len(removed) if dep is not None else 'API metric not collected', 'FAIL' if removed else 'UNVERIFIED' if dep is None else 'PASS'),
+        'Disruption and application quorum': ('%d namespace(s) need fixes (%d with downtime, %d with blocked drains); see Workload impact' % (wi['namespaces'], wi['downtime'], wi['blocked']), 'FAIL' if wi['blocked'] else 'UNVERIFIED' if wi['namespaces'] or res.get('rollout_workloads') is None else 'PASS'),
+        'Per-round acceptance and recovery': ('Not detectable from the cluster', 'MANUAL'),
+    }
+    out = []
+    for prio, title, action, link in CRITICAL:
+        e, r = ev.get(title, ('', 'MANUAL'))
+        out.append({'Priority': prio, 'Check': title, 'Evidence from this run': e, 'Result': r, 'What to do before upgrading': action, 'Reference': link})
+    return out
+
+
+def upgrade_note_rows(rounds):
+    by_minor = {}
+    for r in rounds:
+        by_minor.setdefault(mstr(r['To']), r['Label'])
+    return [{'Round': by_minor[n['Version']], 'Version': n['Version'], 'Provider': n['Provider'], 'Topic': n['Topic'], 'Upgrade summary / action': n['Upgrade summary / action'], 'Result': 'MANUAL', 'Reference': n['Reference']}
+            for n in UPGRADE_NOTES if n['Version'] in by_minor]
+
+
 def project_pods(payload):
     images, problems = [], []
     for x in payload.get('items', []):
@@ -502,7 +670,7 @@ def project_services(payload):
         spec, meta = x.get('spec', {}), x.get('metadata', {})
         ann = meta.get('annotations', {}) or {}
         tls = {k: v for k, v in ann.items() if k in ('service.beta.kubernetes.io/oci-load-balancer-tls-secret', 'service.beta.kubernetes.io/oci-load-balancer-tls-backendset-secret')}
-        if spec.get('type') == 'LoadBalancer' and tls or spec.get('externalIPs'):
+        if spec.get('type') == 'LoadBalancer' and tls or spec.get('externalIPs') or (meta.get('namespace') == 'kube-system' and meta.get('name') == 'kubernetes-dashboard'):
             rows.append({'Namespace': meta.get('namespace', ''), 'Name': meta.get('name', ''), 'Type': spec.get('type', ''), 'ExternalIPs': len(spec.get('externalIPs', [])), 'TLS': tls})
     return rows
 
@@ -522,12 +690,15 @@ class Collector:
     def __init__(self, args):
         self.args = args
         self.coverage = []
+        self.last_stdout = ''
 
     def run(self, name, cmd, kind='json', optional=False):
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=self.args.timeout)
+            self.last_stdout = r.stdout
             if r.returncode:
-                raise ValueError('exit %d; check access/tool availability (stderr not retained)' % r.returncode)
+                lines = [x.strip() for x in (r.stderr or '').splitlines() if x.strip()]
+                raise ValueError('exit %d: %s' % (r.returncode, (lines[-1][:200] if lines else 'no error text; check access/tool availability')))
             data = json.loads(r.stdout) if kind == 'json' else r.stdout
             self.coverage.append({'Query': name, 'Status': 'COLLECTED', 'Detail': ''})
             print('%-34s COLLECTED' % name, flush=True)
@@ -550,7 +721,7 @@ def project_nodepool(p):
             'ADs': sorted({(c.get('availability-domain') or '').split(':')[-1] for c in cfg.get('placement-configs') or [] if c.get('availability-domain')}),
             'CyclingEnabled': cyc.get('is-node-cycling-enabled'), 'MaxSurge': cyc.get('maximum-surge'), 'MaxUnavailable': cyc.get('maximum-unavailable'),
             'EvictionGrace': ev.get('eviction-grace-duration'), 'ForceDelete': ev.get('is-force-delete-after-grace-duration'),
-            'Nodes': [{'Name': n.get('name', ''), 'IP': n.get('private-ip', ''), 'Version': n.get('kubernetes-version', ''), 'State': n.get('lifecycle-state', '')} for n in p.get('nodes') or []]}
+            'Nodes': [{'Name': n.get('name', ''), 'IP': n.get('private-ip', ''), 'Version': n.get('kubernetes-version', ''), 'State': n.get('lifecycle-state', ''), 'Error': ((n.get('node-error') or {}).get('code') or '') + ((': ' + (n.get('node-error') or {}).get('message', '')[:120]) if (n.get('node-error') or {}).get('message') else '')} for n in p.get('nodes') or []]}
 
 
 def collect(args):
@@ -559,10 +730,22 @@ def collect(args):
            'nodepools': [], 'virtual_nodepools': [], 'addons': [], 'addon_catalogs': {}, 'offered_versions': [], 'images': {}, 'kubernetes': {}}
     kc = ['kubectl'] + (['--context', args.context] if args.context else []) + ['--request-timeout=25s']
     ver = c.run('kubectl version', kc + ['version', '-o', 'json'])
-    inv['kubernetes'] = {'server': (ver or {}).get('serverVersion', {}).get('gitVersion', 'UNKNOWN'), 'client': (ver or {}).get('clientVersion', {}).get('gitVersion', 'UNKNOWN')}
+    if ver is None:  # kubectl prints the client version even when the API server is unreachable
+        try:
+            ver = {'clientVersion': json.loads(c.last_stdout).get('clientVersion', {})}
+        except ValueError:
+            ver = {}
+    inv['kubernetes'] = {'server': ver.get('serverVersion', {}).get('gitVersion', 'UNKNOWN'), 'client': ver.get('clientVersion', {}).get('gitVersion', 'UNKNOWN')}
     res = inv['resources']
-    if ver:
-        raw = c.run('nodes', kc + ['get', 'nodes', '-o', 'json'])
+    probe = None
+    api_ok = bool(ver.get('serverVersion'))
+    if not api_ok:  # version failed: probe the API once before skipping everything
+        probe = c.run('nodes (API probe)', kc + ['get', 'nodes', '-o', 'json'])
+        api_ok = probe is not None
+        if not api_ok:
+            c.coverage.append({'Query': 'Kubernetes API', 'Status': 'UNVERIFIED', 'Detail': 'API server unreachable or not authorised: all kubectl queries skipped. Run `kubectl --context <ctx> get nodes` to see the error.'})
+    if api_ok:
+        raw = probe if probe is not None else c.run('nodes', kc + ['get', 'nodes', '-o', 'json'])
         if raw is not None:
             res['nodes'] = project_nodes(raw)
         workloads, problems, got = [], [], False
@@ -646,7 +829,7 @@ def collect(args):
                     if raw:
                         inv['images'][iid] = (raw.get('data') or {}).get('display-name', '')
             raw = c.run('oci installed add-ons', oci + ['ce', 'cluster', 'list-addons', '--cluster-id', cluster_id, '--all'], optional=True)
-            inv['addons'] = [{k: x.get(k) for k in ('name', 'current-installed-version', 'lifecycle-state')} for x in (raw or {}).get('data', [])]
+            inv['addons'] = [dict({k: x.get(k) for k in ('name', 'current-installed-version', 'lifecycle-state')}, **{'pinned-version': x.get('version'), 'pin-known': 'version' in x}) for x in (raw or {}).get('data', [])]
             source = inv['cluster']['Version'] or inv['kubernetes']['server']
             try:
                 rounds = build_rounds(args.source_version or source, args.target, inv['offered_versions'], args.step_versions)
@@ -669,8 +852,8 @@ def collect(args):
 # ----------------------------------------------------------------------------------------------
 # Assessment
 # ----------------------------------------------------------------------------------------------
-def row(rnd, comp, check, cur, compat, result, remarks, ref):
-    return {'Round': rnd, 'Component': comp, 'Check': check, 'Current': cur, 'Target / compatible': compat, 'Result': result, 'Remarks / workaround': remarks, 'Reference': ref}
+def row(rnd, comp, check, cur, compat, result, remarks, ref, when=''):
+    return {'Round': rnd, 'Component': comp, 'Check': check, 'Current': cur, 'Target / compatible': compat, 'Result': result, 'Remarks / workaround': remarks, 'Reference': ref, 'When': when}
 
 
 def worst(results):
@@ -708,7 +891,316 @@ def group_images(inv, catalog):
     return groups, other
 
 
-def build_report(inv, catalog, target, source=None, steps=None, today=None, args_scenario=False):
+# ---------------------------------------------------------------------------------------------
+# Output shaping: fewer rows (collapse rounds, fold passes) and the step-by-step runbook
+# ---------------------------------------------------------------------------------------------
+ESSENTIAL_ADDONS = ('CoreDNS', 'KubeProxy')  # OKE essential add-ons (docs: CoreDNS and kube-proxy)
+
+
+def rnum(label):
+    m = re.match(r'R(\d+)', str(label or ''))
+    return int(m.group(1)) if m else None
+
+
+def compress_rounds(items):
+    """[(1,'PASS'),(2,'PASS'),(3,'FAIL')] -> 'R1-R2 PASS | R3 FAIL'"""
+    out = []
+    for n, res_ in items:
+        if out and out[-1][2] == res_ and out[-1][1] == n - 1:
+            out[-1][1] = n
+        else:
+            out.append([n, n, res_])
+    return ' | '.join(('R%d' % a if a == b else 'R%d-R%d' % (a, b)) + ' ' + res_ for a, b, res_ in out)
+
+
+def collapse_rows(rows):
+    """One row per (component, check): per-round rows are merged, the worst round supplies the remark."""
+    order, groups = [], {}
+    for x in rows:
+        key = (x['Component'], x['Check'])
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(x)
+    out = []
+
+    def make(x, rounds_txt, cur=None, tgt=None, rem=None):
+        return {'Component': x['Component'], 'Check': x['Check'], 'Current': x['Current'] if cur is None else cur,
+                'Target / compatible': x['Target / compatible'] if tgt is None else tgt, 'Result': x['Result'], 'Rounds': rounds_txt,
+                'Remarks / workaround': x['Remarks / workaround'] if rem is None else rem, 'Reference': x['Reference']}
+    for key in order:
+        g = groups[key]
+        per = [x for x in g if rnum(x['Round']) is not None]
+        for x in g:
+            if rnum(x['Round']) is None:
+                out.append(make(x, x['Round']))
+        if not per:
+            continue
+        results = [x['Result'] for x in per]
+        pick = next((x for x in per if x['Result'] == 'FAIL'), None) or next((x for x in per if x['Result'] == 'UNVERIFIED'), per[0])
+        targets = list(dict.fromkeys(x['Target / compatible'] for x in per))
+        nums = [rnum(x['Round']) for x in per]
+        all_pass = set(results) == {'PASS'}
+        base = per[-1] if all_pass else pick  # all rounds compatible: describe the final (most demanding) round
+        if len(targets) > 1 and len(per) <= 6 and all(re.fullmatch(r'[\w.+-]+', t) for t in targets):
+            tgt = ' -> '.join(targets)
+        elif len(targets) > 1 and not all_pass:
+            runs = []
+            for x in per:
+                if runs and runs[-1][2] == x['Target / compatible']:
+                    runs[-1][1] = rnum(x['Round'])
+                else:
+                    runs.append([rnum(x['Round']), rnum(x['Round']), x['Target / compatible']])
+            tgt = ' | '.join(('R%d' % a if a == b else 'R%d-R%d' % (a, b)) + ': ' + (t if len(t) <= 80 else t[:77] + '...') for a, b, t in runs)
+        else:
+            tgt = base['Target / compatible']
+        rounds_txt = ('R%d-R%d' % (nums[0], nums[-1]) if len(nums) > 1 else 'R%d' % nums[0]) if len(set(results)) == 1 else compress_rounds(list(zip(nums, results)))
+        rem = base['Remarks / workaround']
+        if all_pass and len(per) > 1:
+            m_to = re.search(r'-> (\S+)\)', per[-1]['Round'])
+            if m_to:
+                rem = rem.replace(m_to.group(1), 'all round targets (%s)' % rounds_txt)
+        if len(set(results)) > 1:
+            rem = 'R%d: %s' % (rnum(pick['Round']), rem)
+        m = make(dict(pick, Result=worst(results)), rounds_txt, cur=per[0]['Current'], tgt=tgt, rem=rem)
+        out.append(m)
+    return out
+
+
+def fold_pass(rows, label='Passed checks'):
+    """Keep every non-PASS row; fold the PASS rows into one line."""
+    passes = [x for x in rows if x['Result'] == 'PASS']
+    if len(passes) < 3:
+        return rows
+    keep = [x for x in rows if x['Result'] != 'PASS']
+    keep.append({'Component': '%s (%d)' % (label, len(passes)), 'Check': 'No action needed', 'Current': '', 'Target / compatible': '', 'Result': 'PASS', 'Rounds': '',
+                 'Remarks / workaround': '\n'.join('%s: %s' % (x['Component'], x['Check']) for x in passes), 'Reference': ''})
+    return keep
+
+
+def runbook_rows(inv, rounds, raw, stages, pstate, every_round, orphans, auto=None):
+    cluster_id = (inv.get('cluster') or {}).get('Id') or '<cluster-ocid>'
+    vpools = [v['Name'] for v in inv.get('virtual_nodepools', [])]
+    managed = [p for p in pstate]
+    n_new = sum(1 for p in managed if p['method'].startswith('NEW'))
+    case = '%s: %d control-plane round(s) %s; %d managed node pool(s) (%d need a new pool, %d in-place)%s%s. Pool cadence: %s.' % (
+        'Single-minor upgrade' if len(rounds) == 1 else 'Multi-minor upgrade', len(rounds), ' -> '.join([norm(rounds[0]['From'])] + [r['To'] for r in rounds]),
+        len(managed), n_new, len(managed) - n_new, '; %d virtual pool(s) follow the control plane' % len(vpools) if vpools else '',
+        '; %d self-managed/unmapped node(s)' % len(orphans) if orphans else '',
+        'every round (--pool-every-round)' if every_round else 'only when forced by skew/OS image, otherwise once after the final control-plane round (fewest node cycles)')
+    if auto:
+        case += ' Node autoscaling: %s.' % autoscaling_text(auto)
+    rows = [{'Part': 'Use case', 'Step': 'Scenario', 'Action': case, 'Verify / gate': 'Repeat the cycle below once per round; node pools are not touched in rounds where they are deferred.',
+             'Reference': REF['oke_upgrade']}]
+    cycle = [
+        ('1 Prepare (once)', 'Rehearse the round in a non-production cluster, back up application data and manifests, agree the maintenance window, confirm shape/OCPU/volume quotas and subnet IPs for replacement nodes. The control plane cannot be downgraded.',
+         'Critical checks sheet reviewed; owners and rollback plan named.', REF['oke_cp']),
+        ('2 Gate (each round)', 'Resolve every FAIL for the round; accept or fix each UNVERIFIED. Re-run this script after fixes. OKE also requires all worker nodes READY, the Kubernetes Dashboard Service (if present) of type ClusterIP, and both the configured pool version and the running node versions inside the skew limit.',
+         'Round gate = READY (no FAIL).', REF['oke_upgrade']),
+        ('3 Before the control plane', 'Upgrade components that must be valid on both the current and the next Kubernetes version (rows marked "before" in this report), then verify them.',
+         'Components healthy on the current version.', REF['oke_upgrade']),
+        ('4 Control plane', 'oci ce cluster update --cluster-id <OCID> --kubernetes-version v<exact patch>  (Console: select the x.y form OKE recommends). One minor at a time. HA control plane: no control-plane downtime.',
+         'CLUSTER_UPDATE work request SUCCEEDED; kubectl version shows the new server version; kubectl get nodes all Ready.', REF['oke_cp']),
+        ('5 Managed add-ons', 'Essential add-ons (CoreDNS, kube-proxy) with auto-update on are managed by OKE: confirm current-installed-version moved to a listed option. Pinned add-ons are your responsibility: update them to a listed option.',
+         'oci ce cluster list-addons: ACTIVE and expected versions; kube-system pods Ready.', REF['addon_opt']),
+        ('6 System / core node pool', 'Upgrade the system/core pool first (in place: set pool version, cycle nodes; or out of place: new pool, cordon, drain, delete old). One pool at a time, respecting PDBs.',
+         'CoreDNS, metrics-server and ingress/gateway healthy; no pods stuck Pending.', REF['oke_managed']),
+        ('7 Application node pools', 'Then application pools one at a time: stateless first, pools running StatefulSets/PVCs last, one node at a time. Virtual node pools upgrade automatically with the control plane.',
+         'Workloads Ready, PDBs allow disruptions, volumes re-attached.', REF['oke_workers']),
+        ('8 Operators and open-source components', 'Apply the components marked "after" (new CRDs first per each project upgrade guide), then verify their CRDs and webhooks.',
+         'Controllers Ready; CRD versions served; webhooks have ready endpoints.', REF['crd']),
+        ('9 Validate and decide', 'Smoke tests, error-rate/latency comparison, alerts. If another round remains, go back to step 2 with the new source version (rerun this script after collecting a new snapshot).',
+         'Go/no-go recorded.', REF['oke_upgrade'])]
+    for step, action, verify, ref in cycle:
+        rows.append({'Part': 'Every round', 'Step': step, 'Action': action, 'Verify / gate': verify, 'Reference': ref})
+    state = {p['name']: p['min'] for p in managed}
+    sched_before, sched_after = set(), set()
+    ordered = sorted(managed, key=lambda p: (not p['system'], p['name']))
+    for i, r in enumerate(rounds, 1):
+        lab = r['Label']
+        mine = [x for x in raw if x['Round'] == lab]
+        pre_rows = [x for x in raw if x['Round'] == 'Pre-flight']
+        st = next(s for s in stages if s['Round'] == lab)
+        blockers = list(dict.fromkeys('%s: %s' % (x['Section'].split(' ', 1)[1], x['Component']) for x in mine + pre_rows if x['Result'] == 'FAIL'))
+        before = [c_ for c_ in dict.fromkeys(x['Component'] for x in mine if x.get('When') == 'before') if c_ not in sched_before]
+        sched_before.update(before)
+        after_add = list(dict.fromkeys(x['Component'] for x in mine if x.get('When') == 'after' and x['Section'] == '1 Add-ons'))
+        auto_add = list(dict.fromkeys(x['Component'] for x in mine if x.get('When') == 'auto'))
+        after_oss = [c_ for c_ in dict.fromkeys(x['Component'] for x in mine if x.get('When') == 'after' and x['Section'] == '2 Open-source') if c_ not in sched_after]
+        sched_after.update(after_oss)
+        lines = ['Gate: %s (%d FAIL, %d UNVERIFIED)%s' % (st['Gate'], st['FAIL'], st['UNVERIFIED'], '; blockers: ' + short(blockers, 6) if blockers else '')]
+        pools_before, pools_after, deferred, newer = [], [], [], []
+        for p in ordered:
+            if state[p['name']] > kminor(r['To']):
+                newer.append('%s (already v1.%d)' % (p['name'], state[p['name']]))
+                continue
+            due = every_round or p['due_after'] == i
+            if p['due_after'] == 0 and i == 1 and not every_round:
+                due_before = True
+            else:
+                due_before = False
+            if due_before:
+                pools_before.append(p)
+            elif due:
+                pools_after.append(p)
+            else:
+                slack = MAX_SKEW - (kminor(r['To']) - state[p['name']])
+                deferred.append('%s (skew %d of %d after this round)' % (p['name'], kminor(r['To']) - state[p['name']], MAX_SKEW) if slack >= 0 else '%s (OVER LIMIT)' % p['name'])
+
+        def pool_text(p, ver):
+            if p['method'].startswith('NEW') and (p['due_after'] == i or (p['due_after'] == 0 and i == 1)):
+                return "%s%s: NEW pool at v%s with an OKE image, OL8 or later (same shape/ADs %s), cordon+drain old pool, delete it" % (p['name'], ' [system]' if p['system'] else '', ver, short(p['ads']) or 'as current')
+            return "%s%s: set pool version v%s, then cycle nodes (surge %s / unavailable %s)" % (p['name'], ' [system]' if p['system'] else '', ver, p['surge'] if p['surge'] is not None else 'default', p['unavail'] if p['unavail'] is not None else 'default')
+        if pools_before:
+            lines.append('Before control plane (forced by skew/OS image): ' + ' | '.join(pool_text(p, norm(r['From'])) for p in pools_before))
+            for p in pools_before:
+                state[p['name']] = kminor(r['From'])
+        if before:
+            lines.append('Before control plane, update: ' + short(before, 8))
+        lines.append('Control plane: oci ce cluster update --cluster-id %s --kubernetes-version v%s' % (cluster_id, r['To']))
+        if auto_add or after_add:
+            parts = (['auto-updated by OKE, verify: ' + short(auto_add, 6)] if auto_add else []) + (['update pinned/unconfirmed: ' + short(after_add, 6)] if after_add else [])
+            lines.append('Managed add-ons after CP: ' + '; '.join(parts))
+        if pools_after:
+            lines.append('Node pools now (system first): ' + ' | '.join(pool_text(p, r['To']) for p in pools_after))
+            for p in pools_after:
+                state[p['name']] = kminor(r['To'])
+        if newer:
+            lines.append('Node pools already newer than this round (no action; only possible in a planning scenario): ' + short(newer, 6))
+        if deferred:
+            lines.append('Node pools deferred: ' + short(deferred, 8) + ('. They stay inside the skew limit; align them to the target when convenient and before the next minor upgrade.' if i == len(rounds) else ''))
+        if vpools:
+            lines.append('Virtual pools (automatic): ' + short(vpools, 6))
+        if i == len(rounds) and auto and auto['karpenter_nodes']:
+            lines.append('Karpenter-managed nodes (%d): replace them through Karpenter so they run v%s kubelets' % (len(auto['karpenter_nodes']), r['To']))
+        if i == len(rounds) and orphans:
+            lines.append('Self-managed/unmapped nodes: replace %d node(s) with new nodes at v%s' % (len(orphans), r['To']))
+        if after_oss:
+            lines.append('After CP, upgrade open-source: ' + short(after_oss, 8))
+        lines.append('Then validate; %s' % ('repeat the cycle for the next round.' if i < len(rounds) else 'final validation and sign-off.'))
+        rows.append({'Part': lab, 'Step': 'This round', 'Action': '\n'.join(lines), 'Verify / gate': 'Round gate %s' % st['Gate'], 'Reference': REF['oke_cp']})
+    return rows
+
+
+def collapse_guide(guide, rounds):
+    inst, absent, unv = collections.OrderedDict(), [], []
+    for g in guide:
+        if g['Installation status'] == 'Installed':
+            inst.setdefault((g['Component'], g['Current version']), []).append(g)
+        elif g['Installation status'] == 'UNVERIFIED':
+            unv.append(g['Component'])
+        else:
+            absent.append(g['Component'])
+    out = []
+    for (comp, cur), items in inst.items():
+        last = items[-1]
+        res_ = [(rnum(x['Round']), x['Target compatibility']) for x in items]
+        txt = compress_rounds(res_) if all(v in RESULTS for _, v in res_) else last['Target compatibility']
+        out.append({'Component': comp, 'Installation status': 'Installed', 'Current version': cur, 'Target Compatible version': last['Target Compatible version'],
+                    'Target compatibility': txt, 'Candidate evidence': last['Candidate evidence'], 'Link for Compatible version': last['Link for Compatible version'],
+                    'Images': last['Images'], 'Notes': last['Notes']})
+    if unv:
+        out.append({'Component': '%d projects (detection incomplete)' % len(set(unv)), 'Installation status': 'UNVERIFIED', 'Current version': '', 'Target Compatible version': '', 'Target compatibility': 'UNVERIFIED',
+                    'Candidate evidence': '', 'Link for Compatible version': '', 'Images': '', 'Notes': 'CRDs or collection gaps prevent confirming absence: ' + short(sorted(set(unv)), 20)})
+    if absent:
+        out.append({'Component': '%d projects not installed' % len(set(absent)), 'Installation status': 'Not Installed', 'Current version': '', 'Target Compatible version': '', 'Target compatibility': 'Not applicable',
+                    'Candidate evidence': '', 'Link for Compatible version': '', 'Images': '', 'Notes': 'No matching image found (mirrored/renamed images may evade detection): ' + short(sorted(set(absent)), 25)})
+    return out
+
+
+
+def admission_webhook_rows(hooks, ready, rnd='Pre-flight'):
+    """Group identical backend findings; retain every affected webhook identity."""
+    groups = collections.OrderedDict()
+    for h in hooks:
+        if h['FailurePolicy'] != 'Fail':
+            continue
+        service = h.get('Service') or ''
+        if h.get('URL') or not service:
+            issue, result = 'External backend: reachability unverified', 'UNVERIFIED'
+            message = 'External URL webhook with failurePolicy=Fail; confirm reachability during the upgrade.'
+            # The inventory stores only URL presence, not URL identity. Never
+            # imply unrelated external endpoints share a backend.
+            backend = 'external: %s / %s' % (h.get('Config', ''), h['Webhook'])
+        elif service not in ready:
+            issue, result = 'Backend endpoint evidence missing', 'UNVERIFIED'
+            message = 'Backing endpoints not collected for failurePolicy=Fail webhooks.'
+            backend = service
+        elif ready[service] == 0:
+            issue, result = 'Backend has zero ready endpoints', 'FAIL'
+            message = ('Requests matching these webhook rules/selectors may fail. This is backend health evidence, '
+                       'not CRD-version incompatibility or failure of all pod creation. Restore and verify the '
+                       'backend; do not bypass admission automatically.')
+            backend = service
+        elif ready[service] == 1:
+            issue, result = 'Single ready backend endpoint', 'UNVERIFIED'
+            message = ('Test backend availability during drain. Use the operator-supported HA configuration and '
+                       'disruption protection; endpoint count alone does not establish outage or safe horizontal scaling.')
+            backend = service
+        else:
+            continue
+        key = (backend, issue, result)
+        group = groups.setdefault(key, {'message': message, 'members': []})
+        group['members'].append(h)
+    rows = []
+    for (backend, issue, result), group in groups.items():
+        members = group['members']
+        details = '\n'.join('%s %s [configuration: %s; resources: %s]' %
+                            (h['Kind'], h['Webhook'], h.get('Config') or 'not collected',
+                             ', '.join(h.get('Resources') or []) or 'not collected')
+                            for h in sorted(members, key=lambda h: (h['Kind'], h['Webhook'], h.get('Config', ''))))
+        current = 'failurePolicy=Fail; %s; %d webhook(s)' % (backend, len(members))
+        remarks = group['message'] + '\n\nAffected webhooks (%d):\n' % len(members) + details
+        rows.append(row(rnd, 'Admission webhooks', issue, current, 'healthy HA backend', result, remarks, REF['webhook']))
+    if not rows:
+        rows.append(row(rnd, 'Admission webhooks', 'failurePolicy=Fail webhooks have healthy backends',
+                        '%d webhooks' % len(hooks), 'healthy', 'PASS',
+                        'No fail-closed webhook with a missing/single backend.', REF['webhook']))
+    return rows
+
+
+
+def detect_autoscaling(inv, installed):
+    """Which node autoscaler is in use: OKE Cluster Autoscaler add-on, self-managed Cluster Autoscaler, Karpenter."""
+    res = inv['resources']
+    ca, kp, seen = [], [], set()
+    for name, a in installed.items():
+        if re.search('autoscaler', name, re.I):
+            ca.append({'how': 'OKE add-on ' + name, 'version': a.get('current-installed-version') or 'unknown', 'managed': True})
+    for w in res.get('workloads', []):
+        repo, tag, digest, _ = image_parts(w['Image'])
+        ver_ = image_semver(tag) or tag or 'digest-pinned'
+        where = '%s/%s' % (w['Namespace'], w['Name'])
+        if 'cluster-autoscaler' in repo and not ca and (where, 'ca') not in seen:
+            seen.add((where, 'ca'))
+            ca.append({'how': 'Deployment ' + where, 'version': ver_, 'managed': False})
+        if 'karpenter' in repo.lower() and (where, 'kp') not in seen:
+            seen.add((where, 'kp'))
+            kp.append({'how': 'controller ' + where, 'version': ver_})
+    crds = sorted({x['Group'] for x in res.get('crds', []) if x['Group'] == 'karpenter.sh' or x['Group'].endswith('.karpenter.sh')})
+    knodes = [n for n in res.get('nodes', []) if n.get('Karpenter')]
+    return {'ca': ca, 'karpenter': kp, 'karpenter_crds': crds, 'karpenter_nodes': knodes}
+
+
+def autoscaling_text(auto):
+    parts = ['Cluster Autoscaler (%s, v%s)' % (c['how'], c['version']) for c in auto['ca']]
+    if auto['karpenter'] or auto['karpenter_crds'] or auto['karpenter_nodes']:
+        parts.append('Karpenter (%s; %d node(s) labelled karpenter.sh/nodepool; CRDs: %s)' % (short(['%s v%s' % (k['how'], k['version']) for k in auto['karpenter']], 2) or 'controller image not found', len(auto['karpenter_nodes']), short(auto['karpenter_crds']) or 'none'))
+    return '; '.join(parts) or 'None detected (fixed-size pools)'
+
+
+def expand_rows(rows):
+    """Keep every per-round row (node pools are shown in full)."""
+    return [{'Component': x['Component'], 'Check': x['Check'], 'Current': x['Current'], 'Target / compatible': x['Target / compatible'], 'Result': x['Result'], 'Rounds': x['Round'],
+             'Remarks / workaround': x['Remarks / workaround'], 'Reference': x['Reference']} for x in rows]
+
+
+PLAN_COLS = ('Node pool', 'Type', 'Pool version', 'Node versions', 'Nodes', 'Shape', 'OS / image', 'ADs', 'Pods on pool', 'Autoscaler', 'Upgrade strategy (configured)',
+             'Skew at final target', 'Recommended method', 'Why', 'Steps', 'Reference')
+REF['ca_upstream'] = 'https://github.com/kubernetes/autoscaler/tree/master/cluster-autoscaler'
+
+
+def build_report(inv, catalog, target, source=None, steps=None, today=None, args_scenario=False, pool_every_round=False):
     if inv.get('schema_version') != 3:
         raise ValueError('Unsupported inventory schema (expected 3); recollect with this script.')
     today = today or dt.datetime.now(dt.timezone.utc).date()
@@ -716,6 +1208,9 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
     cluster = inv.get('cluster') or {}
     observed = cluster.get('Version') or inv['kubernetes'].get('server') or 'UNKNOWN'
     src = source or observed
+    scenario = bool(source) and norm(source) != norm(observed)
+    if src == 'UNKNOWN':
+        raise ValueError('Control-plane version unknown: kubectl and OCI both returned nothing (see Collection status in inventory.json). Fix access, or pass --source-version for a labelled planning report.')
     offered = inv.get('offered_versions', [])
     rounds = build_rounds(src, target, offered, steps or {})
     final = rounds[-1]['To']
@@ -732,9 +1227,12 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
         if offered:
             ok = norm(to) in offered
             rem = ('Offered by OKE in this region.' if ok else 'Not offered by OKE in this region. Offered: %s. If the source minor is no longer offered, raise an Oracle Support request or contact your Oracle team before planning; do not skip control-plane minors.' % short(offered))
-            if i == 0 and ok and cluster.get('AvailableUpgrades') is not None and norm(to) not in [norm(x) for x in cluster['AvailableUpgrades']]:
+            if i == 0 and not scenario and ok and cluster.get('AvailableUpgrades') is not None and norm(to) not in [norm(x) for x in cluster['AvailableUpgrades']]:
                 ok, rem = False, 'Version is offered in the region but not in this cluster\'s available upgrades (%s). Use one of those or upgrade stepwise.' % short(cluster['AvailableUpgrades'])
-            r5.append(row(r['Label'], 'Control plane', 'Target version offered by OKE', frm, to, 'PASS' if ok else 'FAIL', rem, REF['oke_options']))
+            res_cp = 'PASS' if ok else 'FAIL'
+            if ok and exact(to) and version(to)[2] == 0:
+                res_cp, rem = 'UNVERIFIED', 'Patch .0 is an OKE preview version for early access, not for production. Choose a non-preview patch (OKE docs).'
+            r5.append(row(r['Label'], 'Control plane', 'Target version offered by OKE', frm, to, res_cp, rem, REF['oke_options']))
         else:
             r5.append(row(r['Label'], 'Control plane', 'Target version offered by OKE', frm, to, 'UNVERIFIED', 'OKE offered versions not collected (no OCI access). Confirm the exact patch in Console/`oci ce cluster-options get --cluster-option-id all`.', REF['oke_options']))
         n = kminor(to) - kminor(frm)
@@ -785,26 +1283,18 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
         blk = [p for p in pdbs if p['Allowed'] == 0 and p['Expected'] > 0]
         r5.append(row(pre, 'Workloads', 'PodDisruptionBudgets that block drains', '%d blocking of %d' % (len(blk), len(pdbs)), '0 blocking', 'PASS' if not blk else 'FAIL',
                       'No PDB currently blocks node drain.' if not blk else 'Zero allowed disruptions can block eviction during node drain (cordon itself still works): %s. See Workload rollout for health, replicas and application-safe PDB changes. Do not delete budgets automatically.' % short('%s/%s' % (p['Namespace'], p['Name']) for p in blk), REF['pdb']))
-    # webhooks
+    # workload impact (aggregated; per-namespace detail in 'Workload impact')
+    wi_rows, wi_stats = workload_impact_rows(inv)
+    if res.get('rollout_workloads') is not None:
+        n = wi_stats['namespaces']
+        r5.append(row(pre, 'Workloads', 'Deployments/StatefulSets that cause downtime or stall drains', '%d workload(s) in %d namespace(s) need fixes' % (wi_stats['workloads'], n), '0',
+                      'FAIL' if wi_stats['blocked'] else 'UNVERIFIED' if n else 'PASS',
+                      'Replicas, PDBs and pod placement are drain-safe in this snapshot.' if not n else
+                      'Downtime is a business decision, so only blocked drains fail this check. Namespaces with downtime: %d, with blocked drains: %d, at risk only: %d. Apply the fixes listed per namespace in Workload impact, or agree planned downtime.' % (wi_stats['downtime'], wi_stats['blocked'], wi_stats['risk']), REF['pdb']))
+    # Admission findings share a row when their backend and condition match.
     hooks = res.get('webhooks')
     if hooks is not None:
-        ready = res.get('webhook_ready', {})
-        risky = []
-        for h in hooks:
-            if h['FailurePolicy'] != 'Fail':
-                continue
-            if h['URL'] or not h['Service']:
-                risky.append((h, 'UNVERIFIED', 'External URL webhook with failurePolicy=Fail; confirm reachability during the upgrade.'))
-            elif h['Service'] not in ready:
-                risky.append((h, 'UNVERIFIED', 'Backing endpoints not collected for failurePolicy=Fail webhook.'))
-            elif ready[h['Service']] == 0:
-                risky.append((h, 'FAIL', 'Snapshot reports zero ready endpoints behind %s. Requests matching this webhook rules/selectors may fail. Inspect the collected webhook rules for resource scope; this does not establish a CRD-version incompatibility or failure of all pod creation. Restore and verify the backend; do not bypass admission automatically.' % h['Service']))
-            elif ready[h['Service']] == 1:
-                risky.append((h, 'UNVERIFIED', 'One ready endpoint in the snapshot: test backend availability during drain. Use the operator-supported HA configuration and disruption protection; endpoint count alone does not establish outage or safe horizontal scaling.'))
-        for h, rs, msg in risky:
-            r5.append(row(pre, 'Admission webhook', h['Kind'] + ' ' + h['Webhook'], 'failurePolicy=Fail, ' + (h['Service'] or 'external'), 'healthy HA backend', rs, msg, REF['webhook']))
-        if not risky:
-            r5.append(row(pre, 'Admission webhooks', 'failurePolicy=Fail webhooks have healthy backends', '%d webhooks' % len(hooks), 'healthy', 'PASS', 'No fail-closed webhook with a missing/single backend.', REF['webhook']))
+        r5.extend(admission_webhook_rows(hooks, res.get('webhook_ready', {}), pre))
     aps = res.get('apiservices')
     if aps is not None:
         bad = [a for a in aps if a['Available'] != 'True']
@@ -837,10 +1327,15 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
             r5.append(row('n/a', 'Workloads', 'gitRepo volumes (disabled from 1.36)', '%d workloads' % len(git), '0', 'PASS', 'Not applicable: target is below 1.36.', REF['gitrepo']))
     svcs = res.get('services')
     if svcs is not None:
+        dash = [x for x in svcs if x['Namespace'] == 'kube-system' and x['Name'] == 'kubernetes-dashboard']
+        bad = [x for x in dash if x['Type'] != 'ClusterIP']
+        r5.append(row(pre, 'Kubernetes Dashboard', 'Service type must be ClusterIP', (dash[0]['Type'] if dash else 'not installed'), 'ClusterIP or absent', 'FAIL' if bad else 'PASS',
+                      'The control-plane upgrade fails when the kubernetes-dashboard Service is not ClusterIP. Change it back: kubectl -n kube-system edit service kubernetes-dashboard.' if bad else 'Dashboard Service is ClusterIP or not installed.', REF['oke_upgrade']))
+    if svcs is not None:
         ext = [s for s in svcs if s['ExternalIPs']]
         if g136:
             r5.append(row(g136['Label'], 'Services', 'spec.externalIPs (deprecated in 1.36)', '%d services' % len(ext), 'migrate eventually', 'PASS',
-                          'Not removed by 1.36-1.37 (warning only).' if not ext else 'Still works, but deprecated with a warning: %s. Replace with Service type LoadBalancer/NodePort or Gateway API.' % short('%s/%s' % (s['Namespace'], s['Name']) for s in ext), REF['extips']))
+                          'No Service uses spec.externalIPs.' if not ext else 'Still works, but deprecated with a warning: %s. Replace with Service type LoadBalancer/NodePort or Gateway API.' % short('%s/%s' % (s['Namespace'], s['Name']) for s in ext), REF['extips']))
         xns = []
         for s in svcs:
             for k, v in s['TLS'].items():
@@ -853,7 +1348,7 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
             r5.append(row('n/a', 'Services', 'LB TLS secret must be in the Service namespace (enforced in 1.37)', '%d cross-namespace refs' % len(xns), '0', 'PASS', 'Not applicable: target is below 1.37.', REF['oke_137']))
     if cluster and g136:
         r5.append(row(g136['Label'], 'Cluster', 'Secrets encryption: KMS v2 (1.36+)', 'customer-managed key' if cluster.get('KmsKey') else 'Oracle-managed key', 'no blocker', 'PASS',
-                      'Post-upgrade action: existing unchanged secrets stay on KMS v1 as a read fallback. Re-encrypt them with the OKE KMS v2 migration procedure.' if cluster.get('KmsKey') else 'No customer-managed key: nothing to migrate.', REF['oke_kms2']))
+                      'Upgrading to 1.36.1+ enables KMS provider v2 for new and updated secrets. Existing unchanged secrets can stay on KMS v1 and are not migrated automatically: re-encrypt them with the OKE KMS v2 migration procedure.' if cluster.get('KmsKey') else 'No customer-managed key: nothing to migrate.', REF['oke_kms2']))
 
     # ---- 1. Add-ons ----------------------------------------------------------------------
     r1 = sec['1 Add-ons']
@@ -863,6 +1358,7 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
         for name, a in sorted(installed.items()):
             cur = a.get('current-installed-version') or 'UNRESOLVED'
             state = a.get('lifecycle-state') or ''
+            when = ''
             opts, before = addon_options(inv, name, r['To']), addon_options(inv, name, r['From'])
             if opts is None:
                 res_, rem, comp = 'UNVERIFIED', 'Regional OCI add-on catalog for exactly %s was not collected. Run `oci ce addon-option list --kubernetes-version v%s --all` with OCI access.' % (r['To'], r['To']), 'unknown'
@@ -874,12 +1370,30 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
                     res_, rem = 'PASS', 'Installed package is an ACTIVE OCI option for %s. Re-check after the control-plane upgrade; OKE may offer a newer build.' % r['To']
                 else:
                     both = [v['version-number'] for v in opts if before and any(v['version-number'] == b['version-number'] for b in before)]
-                    res_ = 'FAIL'
-                    rem = ('Update the add-on to %s (valid for both %s and %s) BEFORE this round, then upgrade the control plane.' % (short(both, 3), r['From'], r['To'])) if both else \
-                          ('No add-on build is valid for both versions. Upgrade the control plane, then immediately update the add-on to %s (Console > Add-ons or oci ce cluster update-addon).' % (short((v['version-number'] for v in opts), 3) or 'a listed target option; if none is listed, open an Oracle Support request'))
+                    nxt = short((v['version-number'] for v in opts), 3)
+                    pin, pinned = a.get('pin-known'), bool(a.get('pinned-version'))
+                    if not opts:
+                        res_ = 'FAIL'
+                        rem = 'OCI lists no ACTIVE build of this add-on for %s. Open an Oracle Support request, or remove/replace the add-on before this round.' % r['To']
+                    elif name in ESSENTIAL_ADDONS and pin and not pinned:
+                        res_, when = 'PASS', 'auto'
+                        rem = 'Essential add-on managed by OKE (auto-update on, version not pinned). Its build follows the cluster Kubernetes version, so it cannot match the target before the control plane moves: not a pre-upgrade blocker. After this round confirm current-installed-version becomes one of: %s.' % nxt
+                    elif name in ESSENTIAL_ADDONS:
+                        res_, when = 'UNVERIFIED', 'after'
+                        rem = '%s essential add-on: after this round update it to one of: %s (Console: Add-ons > Edit, or oci ce cluster update-addon --cluster-id <OCID> --addon-name %s).' % ('Pinned' if pin else 'Pin state not collected (recollect for an exact answer);', nxt, name)
+                    elif pin and not pinned:
+                        res_, when = 'PASS', 'auto'
+                        rem = 'Auto-update on (version not pinned): Oracle updates the add-on when a compatible version exists, so there is no pre-upgrade action. After this round confirm it moves to one of: %s.' % nxt
+                    elif both:
+                        res_, when = 'FAIL', 'before'
+                        rem = 'Update the add-on to %s (valid for both %s and %s) BEFORE this round, then upgrade the control plane.' % (short(both, 3), r['From'], r['To'])
+                    else:
+                        res_, when = 'FAIL', 'after'
+                        rem = 'No add-on build is valid for both versions. Upgrade the control plane, then update the add-on to %s (Console, or oci ce cluster update-addon --cluster-id <OCID> --addon-name %s).' % (nxt, name)
             if state and state != 'ACTIVE':
                 res_, rem = 'FAIL', 'Add-on lifecycle state is %s. Resolve (Console > Add-ons > Work requests) before upgrading. %s' % (state, rem)
-            r1.append(row(r['Label'], name, 'Installed package vs OCI catalog for target', '%s (%s)' % (cur, state or 'state n/a'), comp, res_, rem, REF['addon_opt']))
+            mode = 'pin state n/a' if not a.get('pin-known') else 'pinned' if a.get('pinned-version') else 'auto-update'
+            r1.append(row(r['Label'], name, 'Installed package vs OCI catalog for target', '%s (%s, %s)' % (cur, state or 'state n/a', mode), comp, res_, rem, REF['addon_opt'], when))
         for (pid, cur, managed), g in sorted(groups.items()):
             if not pid.startswith('oci:') or g['name'] in installed:
                 continue
@@ -925,13 +1439,17 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
                 elif a['choices'] and not a['choices'].startswith('No maintained'):
                     rem = '%s No release covers both versions; upgrade the control plane, then immediately move to %s (stage first). Source compatibility today: %s.' % (a['reason'], a['choices'], b['result'])
                 else:
-                    rem = '%s No release is documented for %s yet: hold the control plane at the previous minor until the project adds support, or accept the risk after a staging rehearsal.' % (a['reason'], to)
+                    rem = ('Installed release is out of maintenance (end of life). The catalog documents no maintained release for %s. Check the project\'s release/support page for a current release and upgrade the component itself; the Kubernetes upgrade is not what makes it unsupported.' % to) if a['reason'].startswith('Release lists the target but is end-of-life') else \
+                          ('%s No release is documented for %s yet: hold the control plane at the previous minor until the project adds support, or accept the risk after a staging rehearsal.' % (a['reason'], to))
             else:
                 rem = '%s Confirm in the project\'s support page, rehearse in staging%s.' % (a['reason'], (', or move to ' + a['choices']) if a['choices'] and not a['choices'].startswith('No maintained') else '')
                 if p['notes'] and p['notes'] not in rem:
                     rem += ' Note: ' + p['notes']
-            r2.append(row(r['Label'], '%s @ %s' % (g['name'], short(sorted(g['ns']), 3)), 'Installed release vs target Kubernetes', cur + ('' if g['src'] == 'image tag' else ' [from ' + g['src'] + ']'), a['choices'], a['result'], rem, a['link']))
-    # unknown-source CRD owners handled below
+            when = 'before' if (a['result'] == 'FAIL' and not p.get('retired') and bridge) else 'after' if (a['result'] == 'FAIL' and not p.get('retired') and a['choices'] and not a['choices'].startswith('No maintained')) else ''
+            r2.append(row(r['Label'], '%s @ %s' % (g['name'], short(sorted(g['ns']), 3)), 'Installed release vs target Kubernetes', cur + ('' if g['src'] == 'image tag' else ' [from ' + g['src'] + ']'), a['choices'], a['result'], rem, a['link'], when))
+    if res.get('workloads') is None:
+        r2.append(row(pre, 'All open-source components', 'Workload images collected', 'not collected', 'n/a', 'UNVERIFIED',
+                      'No workload data: kubectl collection failed (see Collection status). Nothing was assessed here; an empty list does NOT mean nothing is installed. Fix kubectl access and recollect.', REF['oke_cp']))
     # ---- 3. CRDs -------------------------------------------------------------------------
     r3 = sec['3 CRDs']
     crds = res.get('crds')
@@ -1003,9 +1521,13 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
             r3.append(row(pre, '%d other API groups' % len(quiet), 'Versions and Established', '%d groups' % len(quiet), 'healthy', 'PASS',
                           'No structural problem found in: %s. Schema compatibility with newer operator releases is not evaluated.' % short(quiet, 12), REF['crd']))
 
+    if crds is None:
+        r3.append(row(pre, 'All CRDs', 'CRDs collected', 'not collected', 'n/a', 'UNVERIFIED', 'CRD data not collected (kubectl failed or RBAC denied). Fix access and recollect.', REF['crd']))
     # ---- 4. Node pools -------------------------------------------------------------------
     r4 = sec['4 Node pools']
     plan = []
+    pstate = []
+    auto = detect_autoscaling(inv, installed)
     knodes = nodes or []
     by_ip = {n['InternalIP']: n for n in knodes if n['InternalIP']}
     mapped = set()
@@ -1021,11 +1543,15 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
         oses = sorted({k['OS'] for k in pk if k['OS']})
         imgname = inv.get('images', {}).get(pool['ImageId'], '')
         pool_min = kminor(lo)
+        try:  # OKE checks the configured pool version as well as the running nodes
+            pool_min = min(pool_min, kminor(pool['Version']))
+        except ValueError:
+            pass
         exceed = [r for r in rounds if kminor(r['To']) - pool_min > MAX_SKEW]
         for r in rounds:
             skew = kminor(r['To']) - pool_min
             if kminor(hi) > kminor(r['To']) or (kminor(hi) == kminor(r['To']) and kversion(hi) > kversion(r['To'])):
-                rs, rem = 'FAIL', 'Nodes run a newer Kubernetes (%s) than the control plane target %s; workers must never be ahead.' % (hi, r['To'])
+                rs, rem = 'FAIL', 'Nodes run a newer Kubernetes (%s) than the control plane target %s; workers must never be ahead.%s' % (hi, r['To'], ' (Planning scenario: the live control plane is %s, so this row is an artefact of the assumed source.)' % observed if scenario else '')
             elif skew > MAX_SKEW:
                 keep = r['From']
                 rs = 'FAIL'
@@ -1042,7 +1568,7 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
             oke_img = 'OKE' in imgname
             if ol7:
                 rs, needs_image_change = 'FAIL', True
-                rem = 'Oracle Linux 7 images are not supported for 1.35+ (OKE OL8 images and cgroups v2 required). Create a new node pool with an OKE Oracle Linux 8 image built for the target version and migrate.'
+                rem = 'Oracle Linux 7 images are outside the documented support set for clusters at 1.35+ (OKE OL8 images, custom images based on them, or OL8 platform images with cgroups v2; platform images are not recommended). Create a new node pool with an OKE Oracle Linux 8 image built for the target version and migrate.'
             elif imgname and oke_img:
                 rs, rem = 'PASS', 'OKE image (%s). Choose the OKE image built for the target version when upgrading.' % imgname
             elif not oses and not imgname:
@@ -1050,12 +1576,48 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
             else:
                 rs = 'UNVERIFIED'
                 rem = 'OS %s%s is not confirmed as an OKE image. For 1.35+ use OKE images; platform images are not recommended, and custom OL8 images need cgroups v2 enabled.' % (short(oses) or 'unknown', ' / image ' + imgname if imgname else '')
-            r4.append(row(g135['Label'], pool['Name'], 'Node image/OS supported for 1.35+', short(oses) or imgname or 'unknown', 'OKE OL8 image, cgroups v2', rs, rem, REF['oke_images'] if rs != 'FAIL' else REF['oke_cgroup2']))
+            r4.append(row(g135['Label'], pool['Name'], 'Node image/OS supported for 1.35+', short(oses) or imgname or 'unknown', 'OKE image, cgroups v2', rs, rem, REF['oke_images'] if rs != 'FAIL' else REF['oke_cgroup2']))
         else:
             r4.append(row('n/a', pool['Name'], 'Node image/OS supported for 1.35+', short(oses) or 'unknown', 'n/a', 'PASS', 'Not applicable: target is below 1.35.', REF['oke_images']))
         if pool['Version'] and kversion(pool['Version']) > kversion(lo) and kminor(pool['Version']) > pool_min:
             r4.append(row(pre, pool['Name'], 'Nodes already cycled to pool version', 'pool %s, nodes %s' % (pool['Version'], lo), 'nodes at pool version', 'UNVERIFIED',
                           'The pool version was raised but existing nodes still run %s; skew is evaluated on actual nodes. Cycle the nodes (replace boot volume/replace nodes) to finish.' % lo, REF['oke_managed']))
+        if len(pool['Nodes']) != len(pk):
+            gone = ['%s (IP %s, OCI state %s%s)' % (n['Name'] or 'unnamed', n['IP'] or 'n/a', n['State'] or 'unknown', ', error ' + n['Error'] if n.get('Error') else '') for n in pool['Nodes'] if n['IP'] not in by_ip]
+            r4.append(row(pre, pool['Name'], 'Nodes registered in Kubernetes', 'OCI lists %d, kubectl matched %d' % (len(pool['Nodes']), len(pk)), 'all pool nodes match a Kubernetes node', 'UNVERIFIED',
+                          'OCI reports %d node(s) in this pool but only %d matched a Kubernetes node by InternalIP. Not in kubectl: %s. Causes: node still joining, failed to register, already deleted in Kubernetes, or IP mismatch. If its state is not ACTIVE, or it never joined, fix or delete it before the control-plane round (OKE needs all worker nodes READY). Version, OS and workload rows for this pool use OCI data and exclude it from pod counts.' % (len(pool['Nodes']), len(pk), short(gone, 3) or 'IP not reported by OCI'), REF['oke_cp']))
+        # --- elaborated pool details --------------------------------------------------------
+        cy, sg, un = pool.get('CyclingEnabled'), pool.get('MaxSurge'), pool.get('MaxUnavailable')
+        grace, force = pool.get('EvictionGrace'), pool.get('ForceDelete')
+        strat = 'node cycling %s; max surge %s; max unavailable %s; eviction grace %s; force delete after grace %s' % (
+            'not set' if cy is None else 'enabled' if cy else 'disabled', 'not set' if sg is None else sg, 'not set' if un is None else un, grace or 'not set', 'not set' if force is None else 'yes' if force else 'no')
+        if cy is None and sg is None and un is None:
+            r4.append(row(pre, pool['Name'], 'Upgrade strategy configured', strat, 'cycling settings present', 'UNVERIFIED',
+                          'No node-cycling settings are stored on this pool. Before an in-place upgrade set max surge/max unavailable (or replace nodes manually); a new node pool avoids this dependency.', REF['oke_managed']))
+        elif cy is False:
+            r4.append(row(pre, pool['Name'], 'Upgrade strategy configured', strat, 'cycling enabled', 'UNVERIFIED',
+                          'Node cycling is disabled on this pool: enable it before an in-place upgrade, replace nodes manually, or use a new pool.', REF['oke_managed']))
+        else:
+            r4.append(row(pre, pool['Name'], 'Upgrade strategy configured', strat, 'cycling settings present', 'PASS',
+                          'Node-cycling settings exist. Surge adds replacement nodes first; unavailable limits how many nodes are out at once.' + (' Force delete after grace is on: nodes are removed after the eviction grace period even if pods have not drained.' if force else ''), REF['oke_managed']))
+        size = pool.get('Size') or len(pool['Nodes'])
+        try:
+            size_n = int(size)
+        except (TypeError, ValueError):
+            size_n = len(pool['Nodes'])
+        if size_n <= 1:
+            r4.append(row(pre, pool['Name'], 'Pool size vs disruption', '%s node(s)' % size_n, '>=2 nodes or max surge >= 1', 'UNVERIFIED',
+                          'Single-node pool: pods on it are down while the node is replaced unless a surge node is created first (max surge >= 1) or workloads are moved.', REF['oke_managed']))
+        else:
+            r4.append(row(pre, pool['Name'], 'Pool size vs disruption', '%d node(s)' % size_n, '>=2 nodes', 'PASS', 'Pool has more than one node; with max unavailable %s the rest keep serving.' % ('not set' if un is None else un), REF['oke_managed']))
+        pnode_names = {k['Name'] for k in pk}
+        ppods = [p for p in (res.get('rollout_pods') or []) if p['Node'] in pnode_names]
+        sts_p = [p for p in ppods if any(o.startswith('StatefulSet/') for o in p['Owner'])]
+        if res.get('rollout_pods') is not None:
+            r4.append(row(pre, pool['Name'], 'Workloads on this pool', '%d pods (%d StatefulSet) in %d namespaces' % (len(ppods), len(sts_p), len({p['Namespace'] for p in ppods})), 'drain-safe', 'UNVERIFIED' if sts_p else 'PASS',
+                          'StatefulSet pods run here (%s): drain one node at a time, wait for volume re-attach and readiness before the next.' % short(sorted({p['Namespace'] + '/' + p['Name'] for p in sts_p}), 4) if sts_p else 'No StatefulSet pods on this pool; see Workload impact for per-namespace drain risks.', REF['pdb']))
+        pool_extra = {'Pods on pool': '%d (%d StatefulSet)' % (len(ppods), len(sts_p)) if res.get('rollout_pods') is not None else 'not collected', 'Upgrade strategy (configured)': strat,
+                      'Autoscaler': 'Cluster Autoscaler present (cluster-wide)' if auto['ca'] else 'none detected'}
         # plan
         if exceed or needs_image_change:
             method = 'NEW NODE POOL (out-of-place)'
@@ -1064,22 +1626,28 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
                 why.append('skew would exceed %d at %s (first at %s)' % (MAX_SKEW, final, exceed[0]['Label']))
             if needs_image_change:
                 why.append('OS image must change (OL7/unsupported image)')
-            deadlines = ([exceed[0]] if exceed else []) + ([g135] if needs_image_change and g135 else [])
-            deadline = min(deadlines, key=lambda d: d['Round'])
-            steps_txt = 'Create a node pool at %s using an OKE OL8 image with the same shape and ADs (%s); cordon and drain the old pool respecting PDBs; verify workloads; delete the old pool. Complete this before %s.' % (
-                deadline['From'], short(pool['ADs']) or 'current ADs', deadline['Label'])
+            dues = ([exceed[0]['Round'] - 1] if exceed else []) + ([g135['Round']] if needs_image_change and g135 else [])
+            due_after = min(dues)
+            when_txt = 'before the first control-plane round' if due_after == 0 else 'after round R%d completes (control plane at %s)' % (due_after, rounds[due_after - 1]['To'])
+            steps_txt = 'Create a node pool at %s using an OKE image (OL8 or later) with the same shape and ADs (%s); cordon and drain the old pool respecting PDBs; verify workloads; delete the old pool. Complete this %s.' % (
+                rounds[due_after - 1]['To'] if due_after else norm(src), short(pool['ADs']) or 'current ADs', when_txt)
             if pool['ADs'] and pvs:
                 zones = {z for p in pvs for z in p['Zones']}
                 if zones & {a for a in pool['ADs']}:
                     steps_txt += ' Zonal block volumes exist in this pool\'s AD(s): the new pool must include them.'
         else:
             method = 'IN-PLACE (upgrade pool, cycle nodes)'
+            due_after = len(rounds)
             why = ['skew stays within %d at every round' % MAX_SKEW]
             steps_txt = 'After the control plane reaches the target, set the pool to the target version and cycle nodes (replace boot volume or replace node) with max surge %s / max unavailable %s; drain respects PDBs (eviction grace %s).' % (
                 pool['MaxSurge'] if pool['MaxSurge'] is not None else 'default', pool['MaxUnavailable'] if pool['MaxUnavailable'] is not None else 'default', pool['EvictionGrace'] or 'default')
             if len(pool['Nodes']) == 1 or pool['Size'] in (1, '1'):
                 steps_txt += ' Single-node pool: expect downtime for its pods, or add a node first.'
-        plan.append({'Node pool': pool['Name'], 'Type': 'managed', 'Pool version': pool['Version'], 'Node versions': lo if lo == hi else lo + ' .. ' + hi, 'Nodes': len(pool['Nodes']) or pool['Size'],
+        pnames = {k['Name'] for k in pk}
+        system = bool(re.search(r'(system|core|infra|platform)', pool['Name'], re.I)) or any(
+            p['Namespace'] == 'kube-system' and p['Node'] in pnames and not any(o.startswith('DaemonSet/') for o in p['Owner']) for p in (res.get('rollout_pods') or []))
+        pstate.append({'name': pool['Name'], 'min': pool_min, 'method': method, 'due_after': due_after, 'system': system, 'ads': pool['ADs'], 'surge': pool['MaxSurge'], 'unavail': pool['MaxUnavailable']})
+        plan.append({**pool_extra, 'Node pool': pool['Name'], 'Type': 'managed (system/core)' if system else 'managed', 'Pool version': pool['Version'], 'Node versions': lo if lo == hi else lo + ' .. ' + hi, 'Nodes': len(pool['Nodes']) or pool['Size'],
                      'Shape': pool['Shape'], 'OS / image': short(oses) or imgname or 'unknown', 'ADs': short(pool['ADs']), 'Skew at final target': kminor(final) - pool_min,
                      'Recommended method': method, 'Why': '; '.join(why), 'Steps': steps_txt, 'Reference': REF['oke_managed']})
     for vp in inv.get('virtual_nodepools', []):
@@ -1087,11 +1655,35 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
             r4.append(row(r['Label'], vp['Name'] + ' (virtual)', 'Virtual node pool follows the control plane', vp['Version'], r['To'], 'PASS', 'Virtual nodes upgrade automatically with the control plane; no worker action. Re-test pods after the round.', REF['oke_workers']))
         plan.append({'Node pool': vp['Name'], 'Type': 'virtual', 'Pool version': vp['Version'], 'Node versions': vp['Version'], 'Nodes': '', 'Shape': 'serverless', 'OS / image': 'managed by OKE', 'ADs': '',
                      'Skew at final target': 0, 'Recommended method': 'AUTOMATIC (with control plane)', 'Why': 'virtual nodes follow the control plane', 'Steps': 'No action; validate workloads after the control-plane upgrade.', 'Reference': REF['oke_workers']})
-    orphans = [n for n in knodes if n['InternalIP'] not in mapped and inv.get('nodepools')]
+    orphans = [n for n in knodes if n['InternalIP'] not in mapped and inv.get('nodepools') and not n.get('Karpenter')]
     if orphans:
-        for n in orphans:
-            r4.append(row(pre, n['Name'], 'Node belongs to an OKE node pool', n['Kubelet'], 'managed node pool member', 'UNVERIFIED',
-                          'Node is not in any managed node pool (self-managed or virtual). Self-managed nodes are upgraded by replacing them; verify skew manually (%s vs %s).' % (n['Kubelet'], final), REF['oke_workers']))
+        ov = sorted({n['Kubelet'] for n in orphans if n['Kubelet']}, key=kversion)
+        osk = max(kminor(final) - kminor(v) for v in ov) if ov else 0
+        r4.append(row(pre, 'Nodes outside managed pools (%d)' % len(orphans), 'Node belongs to an OKE node pool', short(ov), 'managed node pool member', 'FAIL' if osk > MAX_SKEW else 'UNVERIFIED',
+                      'Not in any managed node pool (self-managed or otherwise): %s. They are upgraded by replacing them with new nodes; skew vs the final target is %d of %d allowed.' % (short([n['Name'] for n in orphans], 6), osk, MAX_SKEW), REF['oke_workers']))
+    # --- node autoscaling ----------------------------------------------------------------
+    kref = projects['kpo']['reference'] if 'kpo' in projects else REF['ca_upstream']
+    notes, aref = [], REF['ca_upstream']
+    if auto['ca']:
+        notes.append('Cluster Autoscaler resizes existing OKE node pools. Operational recommendation (not an OKE requirement): hold pool sizes or pause scaling decisions during node cycling so it does not fight the replacement.')
+    if auto['karpenter'] or auto['karpenter_crds'] or auto['karpenter_nodes']:
+        notes.append('Karpenter provisions nodes outside OKE node pools, so node-pool upgrade actions do not replace them. Upgrade them through Karpenter (node replacement per the provider docs); provider release compatibility is in the Open-source section.')
+        aref = kref
+    r4.append(row(pre, 'Node autoscaling', 'Autoscaler in use', autoscaling_text(auto), 'known upgrade strategy', 'PASS' if (auto['ca'] or auto['karpenter'] or auto['karpenter_crds'] or auto['karpenter_nodes']) else 'PASS',
+                  ' '.join(notes) or 'No Cluster Autoscaler or Karpenter found (checked add-ons, workload images, karpenter.sh CRDs and node labels): pool sizes change only when you change them.', aref))
+    for c in auto['ca']:
+        if c['managed'] or not re.fullmatch(r'\d+\.\d+(\.\d+)?', str(c['version'])):
+            continue
+        for r in rounds:
+            same = kminor(c['version']) == kminor(r['To'])
+            r4.append(row(r['Label'], 'Cluster Autoscaler (%s)' % c['how'], 'Autoscaler release tracks the Kubernetes minor', 'v%s' % c['version'], '1.%d.x' % kminor(r['To']), 'PASS' if same else 'UNVERIFIED',
+                          'Release matches the control-plane minor.' if same else 'Upstream publishes Cluster Autoscaler per Kubernetes minor and advises matching them: update to a 1.%d.x release after this round.' % kminor(r['To']), REF['ca_upstream'], when='' if same else 'after'))
+    if auto['karpenter_nodes']:
+        kv = sorted({n['Kubelet'] for n in auto['karpenter_nodes'] if n['Kubelet']}, key=kversion)
+        for r in rounds:
+            worst_sk = max(kminor(r['To']) - kminor(v) for v in kv) if kv else 0
+            r4.append(row(r['Label'], 'Karpenter-managed nodes (%d)' % len(auto['karpenter_nodes']), 'Worker version skew vs control plane', short(kv), 'node minor 1.%d - 1.%d' % (kminor(r['To']) - MAX_SKEW, kminor(r['To'])),
+                          'PASS' if 0 <= worst_sk <= MAX_SKEW else 'FAIL', ('Skew %d of %d. Replace nodes through Karpenter after the control-plane round.' % (worst_sk, MAX_SKEW)) if 0 <= worst_sk <= MAX_SKEW else 'Skew limit exceeded: roll these nodes through Karpenter before this round.', kref, when=''))
     if not inv.get('nodepools') and not inv.get('virtual_nodepools'):
         # no OCI data: kubectl-only skew view per observed kubelet version
         for r in rounds:
@@ -1102,6 +1694,7 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
         plan.append({'Node pool': 'OCI data not collected', 'Type': '', 'Pool version': '', 'Node versions': '', 'Nodes': len(knodes), 'Shape': '', 'OS / image': '', 'ADs': '', 'Skew at final target': '',
                      'Recommended method': 'UNVERIFIED', 'Why': 'No node pool metadata (no OCI CLI access).', 'Steps': 'Rerun with OCI CLI access to list node pools.', 'Reference': REF['oke_managed']})
 
+    ahead_nodes = [n for n in knodes if n['Kubelet'] and kminor(n['Kubelet']) > kminor(src)]
     # ---- summary ---------------------------------------------------------------------------
     all_rows = [dict(x, Section=k) for k, v in sec.items() for x in v]
     stages = []
@@ -1110,14 +1703,22 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
         c = {k: sum(x['Result'] == k for x in mine) for k in RESULTS}
         gate = 'BLOCKED' if c['FAIL'] else 'REVIEW' if c['UNVERIFIED'] else 'REVIEW' if any(x['Status'] == 'UNVERIFIED' for x in inv['coverage']) else 'READY'
         stages.append({'Round': r['Label'], 'FAIL': c['FAIL'], 'UNVERIFIED': c['UNVERIFIED'], 'PASS': c['PASS'], 'Gate': gate,
-                       'Control-plane step': 'oci ce cluster update --cluster-id <OCID> --kubernetes-version v%s' % r['To']})
+                       'Control-plane step': 'oci ce cluster update --cluster-id %s --kubernetes-version v%s' % (cluster.get('Id') or '<OCID>', r['To'])})
     incomplete = [x for x in inv['coverage'] if x['Status'] == 'UNVERIFIED']
-    sections = {k: {s: sum(x['Result'] == s for x in v) for s in RESULTS} for k, v in sec.items()}
+    sections = {k: {s: sum(x['Result'] == s for x in (expand_rows(v) if k == '4 Node pools' else collapse_rows(v))) for s in RESULTS} for k, v in sec.items()}
+    collapsed = collections.OrderedDict()
+    for k, v in sec.items():
+        c = expand_rows(v) if k == '4 Node pools' else collapse_rows(v)
+        collapsed[k] = fold_pass(c, 'Passed checks') if k == '5 Readiness' else c
     summary = [{'Item': 'Cluster', 'Value': cluster.get('Name') or inv['context'], 'Note': 'OKE %s, %s' % (cluster.get('Type') or 'type n/a', cluster.get('Region', ''))},
-               {'Item': 'Observed control plane', 'Value': observed, 'Note': 'Planning scenario: ' + src if source else 'Collected'},
+               {'Item': 'Observed control plane', 'Value': observed, 'Note': 'Planning scenario: assumed source %s' % src if scenario else 'Collected'},
+               *([{'Item': 'Scenario consistency', 'Value': 'INCONSISTENT with live data' if ahead_nodes else 'consistent', 'Note': '%d node(s) already run a newer kubelet than the assumed source %s: rows for early rounds (nodes ahead of control plane, kubectl, add-ons) are hypothetical' % (len(ahead_nodes), src) if ahead_nodes else 'No node is newer than the assumed source'}] if scenario else []),
                {'Item': 'Target', 'Value': final, 'Note': '%d round(s), one control-plane minor each' % len(rounds)},
+               {'Item': 'Node pools', 'Value': '%d managed, %d virtual' % (len(inv.get('nodepools', [])), len(inv.get('virtual_nodepools', []))), 'Note': '%d kubectl node(s) = %d matched to managed pools + %d Karpenter + %d other; OCI lists %d pool node(s)' % (len(knodes), len(mapped), len(auto['karpenter_nodes']), len(orphans), sum(len(p['Nodes']) for p in inv.get('nodepools', [])))},
+               {'Item': 'Node autoscaler', 'Value': autoscaling_text(auto), 'Note': 'Detected from add-ons, workload images, karpenter.sh CRDs and node labels'},
                {'Item': 'Collected', 'Value': inv['collected_at'], 'Note': 'Offline rebuilds do not refresh live data'},
                {'Item': 'Open-source catalog reviewed', 'Value': catalog['reviewed_on'], 'Note': 'STALE: PASS downgraded to UNVERIFIED until refreshed' if stale else 'Version matrices; not runtime certification'},
+               {'Item': 'Kubernetes API data', 'Value': 'collected' if res.get('workloads') is not None else 'NOT COLLECTED', 'Note': 'Open-source, CRD, workload and readiness checks need it' if res.get('workloads') is None else ''},
                {'Item': 'Collection gaps', 'Value': len(incomplete), 'Note': short('%s' % x['Query'] for x in incomplete) or 'none'},
                {'Item': 'Other images (not in catalog)', 'Value': len(other), 'Note': 'Listed in Inventory; not assessed'}]
     report = {'schema_version': 3, 'meta': {'target': final, 'source': src, 'observed': observed, 'rounds': rounds, 'stale': stale, 'generated': now()},
@@ -1125,12 +1726,13 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
     sh = report['sheets']
     sh['Summary'] = summary
     sh['Rounds'] = stages
-    for k, v in sec.items():
+    sh['Upgrade runbook'] = runbook_rows(inv, rounds, all_rows, stages, pstate, pool_every_round, orphans, auto)
+    for k, v in collapsed.items():
         sh[k] = v
-    sh['Node pool plan'] = plan
-    sh['Manual checklist'] = MANUAL
+    sh['Node pool plan'] = [{c: x.get(c, '') for c in PLAN_COLS} for x in plan]
     sh['Inventory'] = [{'Image': i, 'Tag': image_parts(i)[1] or 'none', 'Digest pinned': bool(image_parts(i)[2])} for i in sorted(other)] if other else []
-    sh['Collection status'] = inv['coverage']
+    ok_q = [x['Query'] for x in inv['coverage'] if x['Status'] == 'COLLECTED']
+    sh['Collection status'] = [x for x in inv['coverage'] if x['Status'] != 'COLLECTED'] + ([{'Query': '%d queries' % len(ok_q), 'Status': 'COLLECTED', 'Detail': short(ok_q, 40)}] if ok_q else [])
     add_review_sheets(report, inv, catalog, today)
     return report
 
@@ -1172,16 +1774,16 @@ def write_xlsx(path, sheets):
             s = chr(65 + r) + s
         return s
 
-    wide = {'Remarks / workaround': 70, 'Steps': 70, 'Why': 45, 'Reference': 40, 'Current': 32, 'Target / compatible': 32, 'Component': 30, 'Check': 36, 'Image': 60, 'Note': 50, 'Detail': 60, 'Control-plane step': 60}
-    styles = ('<styleSheet xmlns="%s"><fonts count="3"><font><sz val="10"/><name val="Arial"/></font><font><b/><color rgb="FFFFFFFF"/><sz val="10"/><name val="Arial"/></font>'
-              '<font><color rgb="FF1767A5"/><u/><sz val="10"/><name val="Arial"/></font></fonts>'
-              '<fills count="7"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>'
+    wide = {'Reference': 14, 'Link for Compatible version': 14, 'Action': 85, 'Verify / gate': 45, 'Rounds': 22, 'Part': 24, 'Step': 24, 'Remarks / workaround': 70, 'Steps': 70, 'Why': 45, 'Current': 32, 'Target / compatible': 32, 'Component': 30, 'Check': 36, 'Image': 60, 'Note': 50, 'Detail': 60, 'Control-plane step': 60}
+    styles = ('<styleSheet xmlns="%s"><fonts count="4"><font><sz val="10"/><name val="Arial"/></font><font><b/><color rgb="FFFFFFFF"/><sz val="10"/><name val="Arial"/></font>'
+              '<font><color rgb="FF1767A5"/><u/><sz val="10"/><name val="Arial"/></font><font><b/><color rgb="FF1E4E8C"/><sz val="10"/><name val="Arial"/></font></fonts>'
+              '<fills count="8"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>'
               '<fill><patternFill patternType="solid"><fgColor rgb="FF27496D"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFC6EFCE"/></patternFill></fill>'
               '<fill><patternFill patternType="solid"><fgColor rgb="FFFFC7CE"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFEB9C"/></patternFill></fill>'
-              '<fill><patternFill patternType="solid"><fgColor rgb="FFE7E6E6"/></patternFill></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+              '<fill><patternFill patternType="solid"><fgColor rgb="FFE7E6E6"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFDBEAFE"/></patternFill></fill></fills><borders count="2"><border/><border><left style="thin"><color rgb="FF9DB7DC"/></left><right style="thin"><color rgb="FF9DB7DC"/></right><top style="thin"><color rgb="FF9DB7DC"/></top><bottom style="thin"><color rgb="FF9DB7DC"/></bottom></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
               '<cellXfs count="7"><xf fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>'
               '<xf fontId="1" fillId="2" borderId="0" xfId="0" applyFill="1" applyFont="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>'
-              '<xf fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>'
+              '<xf fontId="3" fillId="7" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" horizontal="center"/></xf>'
               + ''.join('<xf fontId="0" fillId="%d" borderId="0" xfId="0" applyFill="1" applyAlignment="1"><alignment vertical="top" horizontal="center" wrapText="1"/></xf>' % f for f in (3, 4, 5, 6))
               + '</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>') % ns
     wb = ET.Element('{' + ns + '}workbook')
@@ -1217,6 +1819,7 @@ def write_xlsx(path, sheets):
                 for c, v in enumerate(values, 1):
                     text = '' if v is None else (js(v) if isinstance(v, (list, dict)) else str(v))
                     url = text.startswith('https://') and ' ' not in text and '\n' not in text
+                    disp = 'Open link' if (url and r > 1) else text
                     style = '1' if r == 1 else '2' if url else stylemap.get(text, '0') if headers[c - 1] in ('Result', 'Gate') else '0'
                     cell = el(rw, 'c', {'r': col(c) + str(r), 's': style})
                     if isinstance(v, bool):
@@ -1226,7 +1829,7 @@ def write_xlsx(path, sheets):
                         el(cell, 'v', text=v)
                     else:
                         cell.set('t', 'inlineStr')
-                        el(el(cell, 'is'), 't', {'{http://www.w3.org/XML/1998/namespace}space': 'preserve'}, re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', text)[:32767])
+                        el(el(cell, 'is'), 't', {'{http://www.w3.org/XML/1998/namespace}space': 'preserve'}, re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', disp)[:32767])
                     if url and r > 1:
                         links.append((col(c) + str(r), text))
             el(ws, 'autoFilter', {'ref': 'A1:%s%d' % (col(len(headers)), len(rows) + 1)})
@@ -1260,12 +1863,15 @@ header{padding:18px 24px;border-bottom:1px solid var(--line);background:var(--ca
 nav{position:sticky;top:0;background:var(--bg);padding:8px 0;z-index:2;display:flex;gap:8px;flex-wrap:wrap}nav a{padding:5px 11px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--fg);text-decoration:none}
 section{margin:18px 0}.tools{display:flex;gap:8px;margin:6px 0;flex-wrap:wrap}select,input{padding:5px 8px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg)}
 .wrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--card)}table{border-collapse:collapse;width:100%}th,td{padding:7px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
-th{background:var(--acc);color:#fff;position:sticky;top:0;white-space:nowrap}td.rem{min-width:340px}a{color:var(--link);word-break:break-all}.note{color:var(--mut);font-size:12px;margin:4px 0 0}"""
+th{background:var(--acc);color:#fff;position:sticky;top:0;white-space:nowrap}td.rem{min-width:340px}a{color:var(--link);word-break:break-all}.note{color:var(--mut);font-size:12px;margin:4px 0 0}.btn{display:inline-block;padding:3px 12px;border-radius:6px;background:#dbeafe;color:#1e4e8c;border:1px solid #9db7dc;text-decoration:none;font-weight:600;font-size:12px;white-space:nowrap}.btn:hover{background:#bfdbfe}nav a{display:inline-block;padding:6px 14px;border-radius:8px;background:#dbeafe;color:#1e4e8c;border:1px solid #9db7dc;font-weight:600;text-decoration:none}nav a:hover{background:#bfdbfe}section{scroll-margin-top:64px}@media(prefers-color-scheme:dark){.btn,nav a{background:#1e3a5f;color:#cfe3ff;border-color:#35557f}.btn:hover,nav a:hover{background:#27497a}}"""
 
 HTML_JS = """function flt(id){var s=document.getElementById(id),rs=s.querySelector('.fr'),st=s.querySelector('.fs'),q=s.querySelector('.fq');
 function ap(){var a=rs?rs.value:'',b=st?st.value:'',c=q.value.toLowerCase();s.querySelectorAll('tbody tr').forEach(function(r){var ok=(!a||r.dataset.r==a||r.dataset.r=='Pre-flight'||r.dataset.r=='n/a')&&(!b||r.dataset.s==b)&&(!c||r.textContent.toLowerCase().indexOf(c)>-1);r.style.display=ok?'':'none'})}
 [rs,st,q].forEach(function(e){if(e)e.addEventListener('input',ap)})}
 document.querySelectorAll('section[data-f]').forEach(function(s){flt(s.id)});"""
+
+
+EXTRA_SHEETS = ('Upgrade runbook', 'Workload impact', 'Critical checks', 'Upgrade notes')  # Workload rollout / Collected details stay in the XLSX and inventory.json
 
 
 def write_html(path, report):
@@ -1274,11 +1880,16 @@ def write_html(path, report):
 
     def cell(k, v):
         t = '' if v is None else (js(v) if isinstance(v, (list, dict)) else str(v))
+        if k == 'Remarks / workaround' and '\n\nAffected webhooks (' in t:
+            message, details = t.split('\n\nAffected webhooks (', 1)
+            count, identities = details.split('):\n', 1)
+            return ('<td class="rem">%s<details><summary>Show affected webhooks (%s)</summary>'
+                    '<div>%s</div></details></td>') % (e(message), e(count), e(identities).replace('\n', '<br>'))
         if k in ('Result', 'Gate'):
             return '<td><span class="pill %s">%s</span></td>' % (e(t), e(t))
         if t.startswith('https://') and ' ' not in t:
-            return '<td><a href="%s" target="_blank" rel="noopener">link</a></td>' % e(t)
-        return '<td class="%s">%s</td>' % ('rem' if k in ('Remarks / workaround', 'Steps') else '', e(t))
+            return '<td><a class="btn" href="%s" target="_blank" rel="noopener">Open</a></td>' % e(t)
+        return '<td class="%s">%s</td>' % ('rem' if k in ('Remarks / workaround', 'Steps', 'Action', 'Required fixes (grouped, with workloads)', 'What to do before upgrading', 'Upgrade summary / action') else '', e(t).replace('\n', '<br>'))
 
     def table(rows, filt=False):
         if not rows:
@@ -1289,23 +1900,25 @@ def write_html(path, report):
 
     def tools(rows):
         rounds = sorted({r['Round'] for r in rows if r.get('Round') and r['Round'] not in ('Pre-flight', 'n/a')})
-        return '<div class="tools"><select class="fr"><option value="">All rounds</option>%s</select><select class="fs"><option value="">All results</option><option>FAIL</option><option>UNVERIFIED</option><option>PASS</option></select><input class="fq" placeholder="Search..."></div>' % ''.join('<option>%s</option>' % e(r) for r in rounds)
+        sel = ('<select class="fr"><option value="">All rounds</option>%s</select>' % ''.join('<option>%s</option>' % e(r) for r in rounds)) if rounds else ''
+        return '<div class="tools">' + sel + '<select class="fs"><option value="">All results</option><option>FAIL</option><option>UNVERIFIED</option><option>PASS</option></select><input class="fq" placeholder="Search..."></div>'
 
     titles = {'1 Add-ons': 'OKE managed add-ons', '2 Open-source': 'Open-source components (not OKE add-ons)', '3 CRDs': 'Custom resource definitions', '4 Node pools': 'Node pools: skew, image and checks', '5 Readiness': 'Cluster readiness and other crucial checks'}
     cards = ''.join('<div class="card"><b>%s</b><span class="pill FAIL">%d FAIL</span> <span class="pill UNVERIFIED">%d UNVERIFIED</span> <span class="pill PASS">%d PASS</span></div>' % (e(titles[k]), c['FAIL'], c['UNVERIFIED'], c['PASS']) for k, c in report['section_counts'].items())
     out = ['<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OKE upgrade assessment</title><style>%s</style></head><body>' % HTML_CSS,
-           '<header><h1>OKE upgrade assessment: %s &rarr; %s</h1><div class="sub">Generated %s. PASS = documented compatible; FAIL = incompatible, see the workaround; UNVERIFIED = evidence missing, confirm manually. Version and structure checks only, no functional tests.</div></header><main>' % (e(meta['observed']), e(meta['target']), e(meta['generated'][:19])),
+           '<header><h1>OKE upgrade assessment: %s &rarr; %s</h1><div class="sub">Generated %s. PASS = documented compatible; FAIL = incompatible, see the workaround; UNVERIFIED = evidence missing, confirm manually. Version and structure checks only, no functional tests. Admission-webhook counts represent grouped backend findings; expand a row to see affected webhooks.</div></header><main>' % (e(meta['source'] + ('' if norm(meta['source']) == norm(meta['observed']) else ' (planning scenario; live cluster ' + meta['observed'] + ')')), e(meta['target']), e(meta['generated'][:19])),
            '<h2>Rounds</h2>' + table(report['stages']), '<div class="cards">%s</div>' % cards, '<h2>Summary</h2>' + table(report['summary']),
-           '<nav>%s<a href="#plan">Node pool plan</a><a href="#manual">Manual checklist</a><a href="#status">Collection status</a></nav>' % ''.join('<a href="#s%d">%s</a>' % (i, e(titles[k])) for i, k in enumerate(titles, 1))]
+           '<nav>%s<a href="#plan">Node pool plan</a><a href="#status">Collection status</a>%s</nav>' % (''.join('<a href="#s%d">%s</a>' % (i, e(titles[k])) for i, k in enumerate(titles, 1)), ''.join('<a href="#extra%d">%s</a>' % (i, e(n)) for i, n in enumerate(EXTRA_SHEETS)))]
     for i, k in enumerate(titles, 1):
         rows = report['sheets'][k]
         out.append('<section id="s%d" data-f="1"><h2>%s</h2>%s%s</section>' % (i, e(titles[k]), tools(rows), table(rows)))
     out.append('<section id="plan"><h2>Node pool plan (new pool vs in-place)</h2><p class="note">New pool when the skew limit of %d would be exceeded or the OS image must change; otherwise upgrade in place.</p>%s</section>' % (MAX_SKEW, table(report['sheets']['Node pool plan'])))
-    out.append('<section id="manual"><h2>Manual checklist (cannot be automated)</h2>%s</section>' % table(report['sheets']['Manual checklist']))
     out.append('<section id="status"><h2>Collection status</h2>%s</section>' % table(report['sheets']['Collection status']))
-    for idx, name in enumerate(('Other Opensource Guide', 'Workload rollout', 'Collected details')):
+    for idx, name in enumerate(EXTRA_SHEETS):
         rows = report['sheets'].get(name, [])
         out.append('<section id="extra%d" data-f="1"><h2>%s</h2>%s%s</section>' % (idx, e(name), tools(rows), table(rows)))
+        if name == 'Collected details':
+            out.append('<p class="note">Full collection details: <a href="inventory.json">inventory.json</a>. Pod evidence is retained there and used for Deployment/StatefulSet analysis.</p>')
     out.append('</main><script>%s</script></body></html>' % HTML_JS)
     Path(path).write_text(''.join(out), encoding='utf-8')
 
@@ -1382,9 +1995,26 @@ def add_review_sheets(report, inv, catalog, today):
                     'Link for Compatible version':rules[0]['reference'] if rules else p['reference'],
                     'Images':'; '.join(sorted(g['images'])) if g else '',
                     'Notes':p['notes']+' '+('Absent from collected workload image patterns; mirrored/renamed images may evade detection. Not a readiness gate.' if status == 'Not Installed' else 'CRDs or collection gaps prevent confirming absence.' if not g else a['reason'])})
-    sh['Workload rollout'] = workload_rollout_rows(inv)
-    sh['Other Opensource Guide'] = guide
-    sh['Collected details']=[{'Category':k,'Record':str(i+1),'Collected fields':json.dumps(x,sort_keys=True)} for k,values in res.items() for i,x in enumerate(values if isinstance(values,list) else [values])]
+    rows, stats = workload_impact_rows(inv)
+    sh['Workload impact'] = rows
+    sh['Critical checks'] = critical_rows(report, inv, groups, report['meta']['rounds'])
+    sh['Upgrade notes'] = upgrade_note_rows(report['meta']['rounds'])
+    # Keep pod evidence for analysis, but present controller/PDB rows only.
+    sh['Workload rollout'] = [r for r in workload_rollout_rows(inv) if r.get('Kind') != 'Pod']
+    report['summary'].append({'Item': 'Workloads needing fixes', 'Value': '%d in %d namespaces' % (stats['workloads'], stats['namespaces']),
+                              'Note': 'Downtime: %d ns, blocked drain: %d ns (see Workload impact)' % (stats['downtime'], stats['blocked'])})
+    sh['Collected details'] = [
+        {'Resource type': key,
+         'Records collected': len(value) if isinstance(value, (list, dict)) else (0 if value is None else 1),
+         'Snapshot evidence': 'Not collected' if value is None else 'Present (empty)' if not value else 'Present',
+         'JSON location': 'inventory.json: resources.' + key}
+        for key, value in res.items()
+    ]
+    sh['Collected details'].append({
+        'Resource type': 'Full collection details', 'Records collected': '',
+        'Snapshot evidence': 'Collection details are available in inventory.json; includes per-Pod evidence used for controller analysis.',
+        'JSON location': 'inventory.json'
+    })
 
 
 
@@ -1397,6 +2027,7 @@ def main():
     p.add_argument('--step-version', action='append', default=[], help='override an intermediate patch, e.g. 1.34=1.34.10 (default: latest offered by OKE)')
     p.add_argument('--snapshot', type=Path, help='rebuild the report offline from a previous output directory (inventory.json)')
     p.add_argument('--catalog', help='replacement open-source compatibility catalog (JSON)')
+    p.add_argument('--pool-every-round', action='store_true', help='runbook: cycle every node pool after each control-plane round (default: only when forced by skew/OS image, else once after the final round)')
     p.add_argument('--skip-oci', action='store_true', help='kubectl-only assessment')
     p.add_argument('--skip-image-lookup', action='store_true', help='do not call oci compute image get for node image names')
     p.add_argument('--cluster-id')
@@ -1428,7 +2059,7 @@ def main():
         inv = collect(a)
         save(out / 'inventory.json', inv)
     today = dt.date.fromisoformat(a.as_of) if a.as_of else None
-    report = build_report(inv, catalog, a.target, a.source_version, a.step_versions, today)
+    report = build_report(inv, catalog, a.target, a.source_version, a.step_versions, today, pool_every_round=a.pool_every_round)
     save(out / 'inventory.json', inv)
     save(out / 'compatibility-catalog.json', catalog)
     save(out / 'upgrade-notes.json', UPGRADE_NOTES)

@@ -34,10 +34,11 @@ class ExportTests(unittest.TestCase):
             'nodepools':[], 'virtual_nodepools':[], 'addons':[], 'addon_catalogs':{}, 'offered_versions':[], 'images':{}
         }
         report = m.build_report(inventory,m.CATALOG,'1.37.1',today=datetime.date(2026,11,30))
-        self.assertIn('Other Opensource Guide',report['sheets'])
         self.assertIn('Workload rollout',report['sheets'])
-        for name in ('CRD details','Webhook details','Upgrade notes','Critical checks'):
+        for name in ('CRD details','Webhook details'):
             self.assertNotIn(name,report['sheets'])
+        for name in ('Upgrade runbook','Upgrade notes','Critical checks'):
+            self.assertIn(name,report['sheets'])
         self.assertNotEqual(report['stages'][0]['Gate'],'READY')
         with tempfile.TemporaryDirectory() as d:
             d=Path(d)
@@ -45,7 +46,7 @@ class ExportTests(unittest.TestCase):
             m.write_html(d/'test.html',report)
             with zipfile.ZipFile(d/'test.xlsx') as z:
                 self.assertIn('xl/workbook.xml',z.namelist())
-            self.assertIn('Other Opensource Guide',(d/'test.html').read_text())
+            self.assertIn('<h2>Upgrade runbook</h2>',(d/'test.html').read_text())
             json.dumps(report)
 
 if __name__ == '__main__':
