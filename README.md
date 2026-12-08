@@ -75,6 +75,18 @@ Round gates are BLOCKED, REVIEW or READY. They are advisory. Manual checks and a
 
 ## Compatibility metadata
 
+### Deprecated API evidence
+
+The deprecated-API check reads one API-server metrics snapshot. An observed API with a known removal release at or before the target is **FAIL** pending remediation verification. Missing metrics, an empty snapshot, or observations with no known removal by the target are **UNVERIFIED**, not PASS. These findings remain visible in the readiness report and require review.
+
+The metric resets when an API-server process restarts. One scrape does not prove coverage of every HA instance or jobs that run infrequently. Review retained metrics or audit events across relevant job schedules, inspect deployment definitions, and test infrequent callers in staging. Recollecting after an upgrade does not recover earlier observations.
+
+[kubent](https://github.com/doitintl/kube-no-trouble) and [Pluto](https://pluto.docs.fairwinds.com/) are optional complementary scanners, not prerequisites. This script does not install or execute them, or import their results. Customers can retain existing scan reports alongside the assessment, or review manifests and historical usage directly. Local manifest/chart scanning can avoid cluster access; cluster-based scans require appropriate read permissions. Static scans cannot establish the safety of API calls embedded in application code.
+
+See the [Kubernetes deprecation policy](https://kubernetes.io/docs/reference/deprecation-policy/) for metric and audit behaviour.
+
+### Component catalog
+
 The script contains a reviewed catalog; it does not fetch upstream compatibility documentation dynamically. Supply a reviewed replacement with `--catalog FILE`. The global review date and refresh interval control stale-catalog handling. Verify source links, release lifecycle and exact managed add-on builds before use.
 
 Offline mode cannot collect missing fields or target-specific OCI catalogs. A source override changes the scenario only; it does not change the observed workload versions. After each real upgrade round, recollect the cluster.

@@ -1267,16 +1267,21 @@ def build_report(inv, catalog, target, source=None, steps=None, today=None, args
     dep = res.get('deprecated_apis')
     if dep is None:
         r5.append(row(pre, 'API usage', 'Removed/deprecated API calls', 'not collected', 'none removed by target', 'UNVERIFIED',
-                      'Metric apiserver_requested_deprecated_apis was not readable (needs GET on nonResourceURL /metrics). Run a manifest/cluster scan with kubent or pluto, or grant the permission and recollect.', REF['deprecation']))
+                      'Metric apiserver_requested_deprecated_apis was not readable (needs GET on nonResourceURL /metrics). Review retained API usage/audit evidence and deployment definitions. Optional kubent/Pluto scans can supplement that review; installation is not required. Granting metrics access and recollecting provides only a snapshot, not complete historical coverage.', REF['deprecation']))
     else:
-        removed = [d for d in dep if d['RemovedIn'] and version(d['RemovedIn']) <= (1, kminor(final))]
+        removed = [d for d in dep if d['RemovedIn'] and version(d['RemovedIn'])[:2] <= (1, kminor(final))]
         for d in removed:
             rr = next((r for r in rounds if kminor(r['To']) >= version(d['RemovedIn'])[1]), rounds[-1])
             r5.append(row(rr['Label'], 'API usage', 'Call to API removed in %s' % d['RemovedIn'], '%s/%s %s' % (d['Group'] or 'core', d['Version'], d['Resource']), 'migrate to a served version', 'FAIL',
-                          'Clients/manifests still request this API. Migrate manifests, Helm charts and controllers to the replacement version before the round; find callers with audit annotation k8s.io/deprecated or kubent/pluto.', REF['deprecation']))
+                          'The snapshot records a request to this API; it does not establish whether the caller has since been fixed. Verify remediation of manifests, Helm charts and controllers before the round. Identify callers using retained audit events with annotation k8s.io/deprecated; optional kubent/Pluto scans can help locate deployment definitions.', REF['deprecation']))
         if not removed:
-            r5.append(row(pre, 'API usage', 'Removed/deprecated API calls', '%d deprecated API(s) seen' % len(dep), 'none removed by %s' % mstr(final), 'PASS',
-                          'No call to an API removed by the target. Deprecated (still served): %s.' % (short('%s/%s %s->%s' % (d['Group'] or 'core', d['Version'], d['Resource'], d['RemovedIn']) for d in dep) or 'none'), REF['deprecation']))
+            observed = short('%s/%s %s->%s' % (d['Group'] or 'core', d['Version'], d['Resource'], d['RemovedIn'] or 'removal release unknown') for d in dep) or 'none'
+            r5.append(row(pre, 'API usage', 'Removed/deprecated API calls', '%d deprecated API(s) seen in snapshot' % len(dep), 'none removed by %s; historical coverage needs review' % mstr(final), 'UNVERIFIED',
+                          'No API call with a known removal release at or before the target was observed in this snapshot. Observed deprecated APIs: %s. '
+                          'This per-API-server metric resets on process restart; one scrape does not establish coverage of every HA instance or infrequent jobs. '
+                          'Review retained metrics/audit evidence covering relevant job schedules and deployment definitions; test infrequent callers in staging. '
+                          'Optional kubent/Pluto scans of manifests or Helm releases can supplement the review, but do not prove that API calls inside application code are safe. '
+                          'Neither tool is installed or run by this script; an empty snapshot is not upgrade clearance.' % observed, REF['deprecation']))
     # PDB
     pdbs = res.get('pdbs')
     if pdbs is not None:
